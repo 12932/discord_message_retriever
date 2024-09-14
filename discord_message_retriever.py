@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-import requests
+import httpx
 import datetime
 import os, errno
 import time
@@ -17,6 +17,7 @@ from alive_progress import alive_bar
 #600000000000000013 //channel-a
 #600000000000000014 //channel-b
 
+#AUTH_TOKEN = "REDACTED"
 AUTH_TOKEN = "REDACTED"
 
 DISCORD_API_ENDPOINT = "https://discord.com/api/v9/"
@@ -25,7 +26,7 @@ DISCORD_API_ENDPOINT = "https://discord.com/api/v9/"
 DISCORD_EPOCH = 1420070400000
 MSG_LIMIT = 100
 ALL_LINES = []
-REQ_SESSION = requests.Session()
+REQ_SESSION = httpx.Client()
 ILLEGAL_CHARS = ["<",">",":","\"","/","\\","|","?", "*", "〡", "·"]
 
 # general headers for downloading shiz
@@ -36,21 +37,23 @@ headers =\
 	'authorization': AUTH_TOKEN,
 	'accept': '*/*',
 	'authority': 'discord.com',
-	'user-agent': 'Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) discord/1.0.9007 Chrome/91.0.4472.164 Electron/13.6.6 Safari/537.36',
+	'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) discord/1.0.9154 Chrome/124.0.6367.243 Electron/30.1.0 Safari/537.36',
 }
 
 def sleep_small():
 	time.sleep(1)
 
-def signal_handler(sig, frame):
+def signal_handler(_sig, _frame):
 	print("Exiting because of CTRL-C")
 	sys.exit(0)
 	
-def sanitise_string(text): #removes all characters that are illegal in windows filenames
+# removes all characters that are illegal in windows filenames
+def sanitise_string(text): 
 	#https://stackoverflow.com/questions/3939361/remove-specific-characters-from-a-string-in-python
 	return strip_emoji_from_string(text).translate({ord(c): None for c in ILLEGAL_CHARS})
 
-def strip_emoji_from_string(text):#returns a string with emojis removed
+# returns a string with emojis removed
+def strip_emoji_from_string(text):
 	emoji_pattern = re.compile("["
 						   u"\U0001F600-\U0001F64F"  # emoticons
 						   u"\U0001F300-\U0001F5FF"  # symbols & pictographs
@@ -61,7 +64,8 @@ def strip_emoji_from_string(text):#returns a string with emojis removed
 						   "]+", flags=re.UNICODE)
 	return emoji_pattern.sub(r'', text)
 
-def parse_jsonmsg_to_text(jsonmsg, channelName): #this may remove some useful data, such as user id
+# this may remove some useful data, such as user id
+def parse_jsonmsg_to_text(jsonmsg, channelName): 
 	timestamp 		= ((int(jsonmsg["id"]) >> 22) + DISCORD_EPOCH) / 1000
 	timestamphuman 	= datetime.datetime.fromtimestamp(timestamp, datetime.timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
 	author 			= jsonmsg["author"]["username"].replace(" ", "")
@@ -171,11 +175,12 @@ def writeWorker(channel_or_guild_id, logname, extension):
 		finally:
 			writeQueue.task_done()
 		
-#gets ALL messages within a given channel, 
-#appends messages to ALL_LINES global, jsonFormat is bool whether format is json
-#globalAppend is bool whether to append to ALL_LINES (for guilds)
+# gets ALL messages within a given channel, 
+# appends messages to ALL_LINES global, jsonFormat is bool whether format is json
+# globalAppend is bool whether to append to ALL_LINES (for guilds)
 def fetchMessages(channel_id, jsonFormat, globalAppend=False):
 	firstMessageID = getFirstMessageOfChannel(channel_id)
+
 	if not firstMessageID:
 		print("Couldn't get first message of channel {}".format(channel_id))
 		return
@@ -236,8 +241,8 @@ def fetchMessages(channel_id, jsonFormat, globalAppend=False):
 
 			if jsonFormat:
 				for message in jsonmsg:
-						writeQueue.put(json.dumps(message))
-						final_msg_id = message["id"]
+					writeQueue.put(json.dumps(message))
+					final_msg_id = message["id"]
 			else:
 				# we want text format
 				# parse each message one by one
@@ -268,7 +273,7 @@ if __name__ == "__main__":
 
 	if sys.argv[2].lower() == "json":
 		is_json_format = True
-		FILE_EXTENSION = "json"
+		FILE_EXTENSION = "jsonl"
 
 	if id_type == "guild":
 		GUILD_NAME 		= getGuildName(CHANNEL_OR_GUILD_ID)
@@ -290,7 +295,8 @@ if __name__ == "__main__":
 	t.daemon = True
 	t.start()
 
-	if len(CHANNEL_IDS) > 1:  #scraping a guild
+	if len(CHANNEL_IDS) > 1:  
+		#scraping a guild
 		for channel_id in CHANNEL_IDS:
 			fetchMessages(channel_id, is_json_format, True)
 			
@@ -319,15 +325,15 @@ if __name__ == "__main__":
 		except Exception as e:
 			print("Error writing to file ", e)
 			print("Dumping instead")
+			
 			with open("discordLog_{}_{}".format(CHANNEL_OR_GUILD_ID, FILE_EXTENSION), "a+", encoding="utf-8") as outFile:
 				for line in sortedArray:
 					outFile.write("{}\n".format(line))
-	else: #only a single channel/DM
+
+	else: 
+		#only a single channel/DM
 		for channel_id in CHANNEL_IDS:
-			if is_json_format:
-				fetchMessages(channel_id, is_json_format, False)
-			else:
-				fetchMessages(channel_id, is_json_format, False)
+			fetchMessages(channel_id, is_json_format, False)
 
 	writeQueue.join()
 	print("Work complete!")
