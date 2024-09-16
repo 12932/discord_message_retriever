@@ -1,3 +1,5 @@
 alive_progress
 emoji
-requests
+httpx
+arrow
+loguru

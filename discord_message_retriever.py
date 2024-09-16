@@ -1,339 +1,316 @@
-# -*- coding: utf-8 -*-
 import httpx
 import datetime
-import os, errno
-import time
 import sys
 import re
 import json
 import queue
 import signal
 import threading
+import argparse
+import arrow
 from alive_progress import alive_bar
+from loguru import logger
 
-#REDACTED //dm-a
-#REDACTED //dm-b
-#600000000000000012 //dm-c
-#600000000000000013 //channel-a
-#600000000000000014 //channel-b
-
-#AUTH_TOKEN = "REDACTED"
+# Constants
 AUTH_TOKEN = "REDACTED"
-
 DISCORD_API_ENDPOINT = "https://discord.com/api/v9/"
-
-#dont change
 DISCORD_EPOCH = 1420070400000
 MSG_LIMIT = 100
-ALL_LINES = []
-REQ_SESSION = httpx.Client()
-ILLEGAL_CHARS = ["<",">",":","\"","/","\\","|","?", "*", "〡", "·"]
+ILLEGAL_CHARS = ["<", ">", ":", '"', "/", "\\", "|", "?", "*", "〡", "·"]
 
-# general headers for downloading shiz
-headers =\
-{
-	'accept-encoding': 'gzip, deflate',
-	'accept-language': 'en-US',
-	'authorization': AUTH_TOKEN,
-	'accept': '*/*',
-	'authority': 'discord.com',
-	'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) discord/1.0.9154 Chrome/124.0.6367.243 Electron/30.1.0 Safari/537.36',
+# Headers
+headers = {
+    "accept-encoding": "gzip, deflate",
+    "accept-language": "en-US",
+    "authorization": AUTH_TOKEN,
+    "accept": "*/*",
+    "authority": "discord.com",
+    "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) discord/1.0.9154 Chrome/124.0.6367.243 Electron/30.1.0 Safari/537.36",
 }
 
-def sleep_small():
-	time.sleep(1)
+DEFAULT_TIMEOUTS = (3.3, 9.3)
+# Global httpx client
+HTTPX_CLIENT = httpx.Client(headers=headers, timeout=DEFAULT_TIMEOUTS)
+
 
 def signal_handler(_sig, _frame):
-	print("Exiting because of CTRL-C")
-	sys.exit(0)
-	
-# removes all characters that are illegal in windows filenames
-def sanitise_string(text): 
-	#https://stackoverflow.com/questions/3939361/remove-specific-characters-from-a-string-in-python
-	return strip_emoji_from_string(text).translate({ord(c): None for c in ILLEGAL_CHARS})
+    logger.info("Exiting because of CTRL-C")
+    sys.exit(0)
 
-# returns a string with emojis removed
+
+def sanitise_string(text):
+    return strip_emoji_from_string(text).translate(
+        {ord(c): None for c in ILLEGAL_CHARS}
+    )
+
+
 def strip_emoji_from_string(text):
-	emoji_pattern = re.compile("["
-						   u"\U0001F600-\U0001F64F"  # emoticons
-						   u"\U0001F300-\U0001F5FF"  # symbols & pictographs
-						   u"\U0001F680-\U0001F6FF"  # transport & map symbols
-						   u"\U0001F1E0-\U0001F1FF"  # flags (iOS)
-						   u"\U00002702-\U000027B0"
-						   u"\U000024C2-\U0001F251"
-						   "]+", flags=re.UNICODE)
-	return emoji_pattern.sub(r'', text)
+    emoji_pattern = re.compile(
+        "["
+        "\U0001f600-\U0001f64f"  # emoticons
+        "\U0001f300-\U0001f5ff"  # symbols & pictographs
+        "\U0001f680-\U0001f6ff"  # transport & map symbols
+        "\U0001f1e0-\U0001f1ff"  # flags (iOS)
+        "\U00002702-\U000027b0"
+        "\U000024c2-\U0001f251"
+        "]+",
+        flags=re.UNICODE,
+    )
+    return emoji_pattern.sub(r"", text)
 
-# this may remove some useful data, such as user id
-def parse_jsonmsg_to_text(jsonmsg, channelName): 
-	timestamp 		= ((int(jsonmsg["id"]) >> 22) + DISCORD_EPOCH) / 1000
-	timestamphuman 	= datetime.datetime.fromtimestamp(timestamp, datetime.timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
-	author 			= jsonmsg["author"]["username"].replace(" ", "")
-	discriminator 	= jsonmsg["author"]["discriminator"]
-	authorID 		= jsonmsg["author"]["id"]
-	content 		= jsonmsg["content"]
-	msgID			= jsonmsg["id"]
-	
-	for attachment in jsonmsg["attachments"]:
-		if not content:
-			content += "{} ".format(attachment["url"])
-		else:
-			content += " {}".format(attachment["url"])
-		
-	formatted = "[{} UTC] #{} <{}> {}#{}: {}".format(timestamphuman, channelName, authorID, author, discriminator, content)
-	return formatted
-	
-def removeFile(filename):
-	try:
-		os.remove(filename)
-	except OSError as e:
-		if e.errno != errno.ENOENT:
-			raise
 
-def getChannels(guild_id): #returns list of channel ids
-	guildReq = REQ_SESSION.get("{}/guilds/{}/channels".format(DISCORD_API_ENDPOINT, guild_id), headers=headers)
-	if guildReq.status_code != 200:
-		print("STATUS RESPONSE FOR GET CHANNELS - {0}, {1}".format(guildReq.status_code, guildReq.text))
-		sleep_small()
-		return None
+def parse_jsonmsg_to_text(jsonmsg, channel_name):
+    timestamp = ((int(jsonmsg["id"]) >> 22) + DISCORD_EPOCH) / 1000
+    timestamp_human = datetime.datetime.fromtimestamp(
+        timestamp, datetime.timezone.utc
+    ).strftime("%Y-%m-%d %H:%M:%S")
+    author = jsonmsg.get("author", {})
+    author_name = author.get("username", "Unknown").replace(" ", "")
+    discriminator = author.get("discriminator", "0000")
+    author_id = author.get("id", "Unknown")
+    content = jsonmsg.get("content", "")
 
-	jResponse = guildReq.json()
+    for attachment in jsonmsg.get("attachments", []):
+        content += f" {attachment.get('url', '')}"
 
-	return [channel["id"] for channel in jResponse]
+    return f"[{timestamp_human} UTC] #{channel_name} <{author_id}> {author_name}#{discriminator}: {content}"
 
-def getMessageCountOfChannel(channel_id, channel_type, guild_id=None):
-	if channel_type == "DM":
-		countReq = REQ_SESSION.get("{}/channels/{}/messages/search?max_id=1999999992378852352"
-									.format(DISCORD_API_ENDPOINT, channel_id), headers=headers)
-	else:
-		countReq = REQ_SESSION.get("{}/guilds/{}/messages/search?channel_id={}&include_nsfw=true"
-									.format(DISCORD_API_ENDPOINT, guild_id, channel_id), headers=headers)
-	if countReq.status_code != 200:
-		print("STATUS RESPONSE FOR MESSAGE COUNT - {0}, {1}".format(countReq.status_code, countReq.text))
-		sleep_small()
-		return None
-	
-	return countReq.json()['total_results']
 
-def getFirstMessageOfChannel(channel_id): #trick
-	firstMessages = REQ_SESSION.get("{}/channels/{}/messages?after={}&limit=100".format(DISCORD_API_ENDPOINT, channel_id, int(channel_id)-1), headers=headers)
-	if firstMessages.status_code != 200:
-		print("STATUS RESPONSE FOR FIRST MESSAGE - {0}, {1}".format(firstMessages.status_code, firstMessages.text))
-		sleep_small()
-		return None
+def get_api_data(url):
+    try:
+        response = HTTPX_CLIENT.get(url)
+        response.raise_for_status()
+        return response.json()
+    except httpx.HTTPStatusError as e:
+        logger.error(f"HTTP error occurred: {e}")
+        return None
+    except json.JSONDecodeError:
+        logger.error("Failed to decode JSON response")
+        return None
+    except Exception as e:
+        logger.error(f"An unexpected error occurred: {e}")
+        return None
 
-	if len(firstMessages.json()) > 2:
-		return int(firstMessages.json()[-1]["id"]) - 1
-	else:
-		return None
+
+def get_channels(guild_id):
+    data = get_api_data(f"{DISCORD_API_ENDPOINT}/guilds/{guild_id}/channels")
+    return [channel.get("id") for channel in data or []]
+
+
+def get_message_count(channel_id, channel_type, guild_id=None, after_time=None):
+    if channel_type == "DM":
+        url = f"{DISCORD_API_ENDPOINT}/channels/{channel_id}/messages/search?max_id=1999999992378852352"
+    else:
+        url = f"{DISCORD_API_ENDPOINT}/guilds/{guild_id}/messages/search?channel_id={channel_id}&include_nsfw=true"
+
+    if after_time:
+        url += f"&min_id={snowflake_from_time(after_time)}"
+
+    data = get_api_data(url)
+    return data.get("total_results", 0) if data else 0
+
+
+def get_first_message_id(channel_id, after_time=None):
+    url = f"{DISCORD_API_ENDPOINT}/channels/{channel_id}/messages?limit=100"
+    if after_time:
+        url += f"&after={snowflake_from_time(after_time)}"
+    else:
+        url += f"&after={int(channel_id)-1}"
+
+    messages = get_api_data(url)
+    return (
+        int(messages[-1].get("id", 0)) - 1 if messages and len(messages) > 2 else None
+    )
+
 
 def get_guild_id_from_channel_id(channel_id):
-	chanReq = REQ_SESSION.get("{}/channels/{}".format(DISCORD_API_ENDPOINT, channel_id), headers=headers)
-	if chanReq.status_code != 200:
-		print("STATUS RESPONSE FOR GET CHANNEL - {0}, {1}".format(chanReq.status_code, chanReq.text))
-		sleep_small()
-		return None
+    data = get_api_data(f"{DISCORD_API_ENDPOINT}/channels/{channel_id}")
+    return data.get("guild_id") if data else None
 
-	jResponse = chanReq.json()
-	return jResponse["guild_id"]
-	
-def getGuildName(guild_id):
-	guildReq = REQ_SESSION.get("{}/guilds/{}".format(DISCORD_API_ENDPOINT, guild_id), headers=headers)
-	if guildReq.status_code != 200:
-		print("STATUS RESPONSE FOR GET GUILD - {0}, {1}".format(guildReq.status_code, guildReq.text))
-		sleep_small()
-		return None
 
-	jResponse = guildReq.json()
+def get_guild_name(guild_id):
+    data = get_api_data(f"{DISCORD_API_ENDPOINT}/guilds/{guild_id}")
+    return data.get("name", "Unknown Guild") if data else "Unknown Guild"
 
-	return jResponse["name"]
 
-def getChannelName(channel_id): #returns name of channel given ID
-	channelReq = REQ_SESSION.get("{}/channels/{}".format(DISCORD_API_ENDPOINT, channel_id), headers=headers)
-	if channelReq.status_code != 200:
-		print("STATUS RESPONSE FOR CHANNEL NAME - {0}, {1}".format(channelReq.status_code, channelReq.text))
-		sleep_small()
-		return None
+def get_channel_name(channel_id):
+    data = get_api_data(f"{DISCORD_API_ENDPOINT}/channels/{channel_id}")
+    if not data:
+        return ("Unknown Channel", 0)
+    if "name" not in data:
+        recipients = data.get("recipients", [{}])
+        return (recipients[0].get("username", "Unknown User"), 1)
+    return (data.get("name", "Unknown Channel"), 0)
 
-	if "name" not in channelReq.json(): #channel is a DM channel (could be group)
-		print("Channel is a DM channel?")
-		return (channelReq.json()["recipients"][0]['username'], 1)
-	else:
-		print("Channel is a normal channel")
-		return (channelReq.json()["name"], 0)
 
-def writeWorker(channel_or_guild_id, logname, extension):
-	clean_name 			= sanitise_string(logname)
-	utcnow_timestamp 	= datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d_%H_%M_%S")
-	while True:
-		try:
-			msgToWrite = writeQueue.get()
-			with open("discord_log_{}_{}_{}.{}".format(channel_or_guild_id, clean_name, utcnow_timestamp, extension), "a+", encoding="utf-8") as outFile:
-				outFile.write("{}\n".format(msgToWrite))
-		except Exception as e:
-			print(f"Error in write worker! {e}")
-		finally:
-			writeQueue.task_done()
-		
-# gets ALL messages within a given channel, 
-# appends messages to ALL_LINES global, jsonFormat is bool whether format is json
-# globalAppend is bool whether to append to ALL_LINES (for guilds)
-def fetchMessages(channel_id, jsonFormat, globalAppend=False):
-	firstMessageID = getFirstMessageOfChannel(channel_id)
+def write_worker(channel_or_guild_id, logname, extension):
+    clean_name = sanitise_string(logname)
+    utcnow_timestamp = datetime.datetime.now(datetime.timezone.utc).strftime(
+        "%Y-%m-%d_%H_%M_%S"
+    )
+    filename = (
+        f"discord_log_{channel_or_guild_id}_{clean_name}_{utcnow_timestamp}.{extension}"
+    )
 
-	if not firstMessageID:
-		print("Couldn't get first message of channel {}".format(channel_id))
-		return
-	
-	channelName, DM = getChannelName(channel_id)
+    while True:
+        try:
+            msg_to_write = write_queue.get()
+            with open(filename, "a+", encoding="utf-8") as outfile:
+                outfile.write(f"{msg_to_write}\n")
+        except Exception as e:
+            logger.error(f"Error in write worker: {e}")
+        finally:
+            write_queue.task_done()
 
-	if DM == 1:
-		totalMessageCount 	= getMessageCountOfChannel(channel_id, "DM")
-	else:
-		guild_id 			= get_guild_id_from_channel_id(channel_id)
-		totalMessageCount 	= getMessageCountOfChannel(channel_id, "channel", guild_id)
-		if not totalMessageCount:
-			print("Couldn't get message count of channel, has Discord indexed the channel yet?")
-			return
 
-	final_msg_id = firstMessageID
-	
-	total_processed = 0
-	with alive_bar(total=totalMessageCount, manual=True) as bar:
-		while True:
-			is_chunk_complete = False
-			
-			while not is_chunk_complete:
-				try:
-					msgblockReq = REQ_SESSION.get("{}/channels/{}/messages?after={}&limit={}".format(DISCORD_API_ENDPOINT, channel_id, final_msg_id, MSG_LIMIT), headers=headers)
-					msgblockReq.raise_for_status()
-					
-					is_chunk_complete = True
-				except Exception as e:
-					if msgblockReq.status_code == 429:
-						delay = msgblockReq.headers.get("Retry-After")
-						if delay:
-							time.sleep(float(delay))
-						else:
-							sleep_small()
-					else:
-						with open("errorLog.log", "a+", encoding="utf-8") as errorLogFile:
-							errorLogFile.write(f"Error grabbing block after {final_msg_id}, {e}\n")
-				finally:
-					# enable this if you are on a server connection
-					# time.sleep(0.25)
-					pass
-							
-			jsonmsg = msgblockReq.json()
+def snowflake_from_time(time):
+    """Convert a datetime to a Discord snowflake ID."""
+    return str((int(time.timestamp() * 1000) - DISCORD_EPOCH) << 22)
 
-			# reached the end of the channel, no more messages
-			if len(jsonmsg) == 0:
-				break
 
-			jsonmsg.reverse() #discord gives us the lines from recent-old, so we reverse them
+def fetch_messages(channel_id, json_format, global_append=False, after_time=None):
+    first_message_id = get_first_message_id(channel_id, after_time)
+    if not first_message_id:
+        logger.warning(f"Couldn't get first message of channel {channel_id}")
+        return
 
-			# Set bar pos
-			total_processed += len(jsonmsg)
-			if total_processed > totalMessageCount:
-				total_processed = totalMessageCount
+    channel_name, is_dm = get_channel_name(channel_id)
+    total_message_count = get_message_count(
+        channel_id,
+        "DM" if is_dm else "channel",
+        None if is_dm else get_guild_id_from_channel_id(channel_id),
+        after_time,
+    )
 
-			bar(total_processed / totalMessageCount)
+    if not total_message_count:
+        logger.info("No messages found in the specified time range.")
+        return
 
-			if jsonFormat:
-				for message in jsonmsg:
-					writeQueue.put(json.dumps(message))
-					final_msg_id = message["id"]
-			else:
-				# we want text format
-				# parse each message one by one
-				for message in jsonmsg:
-					formatted = parse_jsonmsg_to_text(message, channelName) #parse it into a text format
-					if globalAppend:
-						ALL_LINES.append(formatted.replace("\n"," ").strip())
-					else:
-						writeQueue.put(formatted.replace("\n"," ").strip())
+    final_msg_id = first_message_id
+    total_processed = 0
 
-					final_msg_id = message["id"]
-				
+    with alive_bar(total=total_message_count, manual=True) as bar:
+        while True:
+            url = f"{DISCORD_API_ENDPOINT}/channels/{channel_id}/messages?after={final_msg_id}&limit={MSG_LIMIT}"
+            if after_time:
+                url += f"&after={snowflake_from_time(after_time)}"
+
+            messages = get_api_data(url)
+
+            if not messages:
+                break
+
+            messages.reverse()
+            total_processed += len(messages)
+            bar(min(total_processed / total_message_count, 1))
+
+            for message in messages:
+                if json_format:
+                    write_queue.put(json.dumps(message))
+                else:
+                    formatted = parse_jsonmsg_to_text(message, channel_name)
+                    if global_append:
+                        all_lines.append(formatted.replace("\n", " ").strip())
+                    else:
+                        write_queue.put(formatted.replace("\n", " ").strip())
+
+                final_msg_id = message.get("id", final_msg_id)
+
+
+def main():
+    signal.signal(signal.SIGINT, signal_handler)
+
+    parser = argparse.ArgumentParser(
+        description="Retrieve Discord messages with optional time filter."
+    )
+    parser.add_argument("id", help="Channel or guild ID")
+    parser.add_argument("format", choices=["json", "txt"], help="Output format")
+    parser.add_argument("id_type", choices=["guild", "channel", "dm"], help="ID type")
+    parser.add_argument(
+        "--after",
+        help="Retrieve messages after this time (e.g., '2 months ago', '2023-01-01')",
+    )
+
+    args = parser.parse_args()
+
+    channel_or_guild_id = args.id
+    is_json_format = args.format == "json"
+    id_type = args.id_type
+
+    after_time = None
+    if args.after:
+        try:
+            after_time = arrow.get(args.after)
+        except arrow.parser.ParserError:
+            # try to parse as a relative human time
+            try:
+                after_time = arrow.utcnow().dehumanize(args.after).floor("day")
+            except ValueError:
+                logger.error(f"Invalid time format: {args.after}")
+                sys.exit(1)
+
+    file_extension = "jsonl" if is_json_format else "txt"
+
+    if id_type == "guild":
+        guild_name = get_guild_name(channel_or_guild_id)
+        channel_ids = get_channels(channel_or_guild_id)
+    elif id_type in ["channel", "dm"]:
+        channel_ids = [channel_or_guild_id]
+        guild_name, is_dm = get_channel_name(channel_or_guild_id)
+        if is_dm:
+            guild_name += "DM"
+    else:
+        logger.error("Invalid channel type (must be guild, channel, or dm)")
+        sys.exit(1)
+
+    global write_queue, all_lines
+    write_queue = queue.Queue()
+    all_lines = []
+
+    t = threading.Thread(
+        target=write_worker, args=[channel_or_guild_id, guild_name, file_extension]
+    )
+    t.daemon = True
+    t.start()
+
+    for channel_id in channel_ids:
+        fetch_messages(channel_id, is_json_format, len(channel_ids) > 1, after_time)
+
+    if len(channel_ids) > 1:
+        logger.info("Sorting messages...")
+        all_lines.sort(
+            key=lambda x: datetime.datetime.strptime(
+                x.split("]")[0], "[%Y-%m-%d %H:%M:%S UTC"
+            )
+            if not is_json_format
+            else json.loads(x).get("id", 0)
+        )
+        logger.info("Sorting complete")
+
+        guild_name = sanitise_string(guild_name.replace(" ", "_"))
+        utcnow_timestamp = datetime.datetime.now(datetime.timezone.utc).strftime(
+            "%Y-%m-%d_%H_%M_%S"
+        )
+        filename = f"discordLog_{channel_or_guild_id}_{guild_name}_{utcnow_timestamp}.{file_extension}"
+
+        try:
+            with open(filename, "a+", encoding="utf-8") as outfile:
+                for line in all_lines:
+                    outfile.write(f"{line}\n")
+        except Exception as e:
+            logger.error(f"Error writing to file: {e}")
+            logger.info("Dumping to alternative file")
+            with open(
+                f"discordLog_{channel_or_guild_id}.{file_extension}",
+                "a+",
+                encoding="utf-8",
+            ) as outfile:
+                for line in all_lines:
+                    outfile.write(f"{line}\n")
+
+    write_queue.join()
+    logger.info("Work complete!")
+
+
 if __name__ == "__main__":
-	signal.signal(signal.SIGINT, signal_handler)
-	
-	if len(sys.argv) < 4:
-		print("Incorrect usage! Usage discord_message_retriever.py [channel/guild ID] [format(json/txt)] [ID type(guild/channel/dm]")
-		sys.exit(1)
-	
-	print(sys.argv)
-	
-	id_type = sys.argv[3].lower()
-
-	is_single_channel = False
-	is_json_format = False
-	FILE_EXTENSION = "txt"
-	CHANNEL_OR_GUILD_ID = sys.argv[1]
-
-	if sys.argv[2].lower() == "json":
-		is_json_format = True
-		FILE_EXTENSION = "jsonl"
-
-	if id_type == "guild":
-		GUILD_NAME 		= getGuildName(CHANNEL_OR_GUILD_ID)
-		CHANNEL_IDS 	= getChannels(CHANNEL_OR_GUILD_ID)
-	elif id_type == "channel" or id_type == "dm":
-		# we have a single channel (could be DM)
-		CHANNEL_IDS 	= [CHANNEL_OR_GUILD_ID]
-		GUILD_NAME, DM 	= getChannelName(CHANNEL_OR_GUILD_ID)
-		if DM:
-			GUILD_NAME += "DM"
-			
-		is_single_channel = True
-	else:
-		print("Invalid channel type (guild or channel or dm")
-		sys.exit(1)
-	
-	writeQueue = queue.Queue()	#create queue to write messages to
-	t = threading.Thread(target=writeWorker, args=[CHANNEL_OR_GUILD_ID, GUILD_NAME, FILE_EXTENSION])
-	t.daemon = True
-	t.start()
-
-	if len(CHANNEL_IDS) > 1:  
-		#scraping a guild
-		for channel_id in CHANNEL_IDS:
-			fetchMessages(channel_id, is_json_format, True)
-			
-		sortedArray = ALL_LINES
-
-		print("Sorting...")
-		if not is_json_format:
-			#(sorts lines by datetime string)
-			ALL_LINES.sort(key=lambda x: datetime.datetime.strptime(x.split(']')[0], "[%Y-%m-%d %H:%M:%S UTC"), reverse=False)
-		else:
-			#sort lines by ID (snowflake)
-			ALL_LINES.sort(key=lambda k: k.get('id', 0), reverse=False)
-			
-		print("Sorted")
-
-		if is_single_channel:
-			GUILD_NAME += "CHANNEL"
-		GUILD_NAME = GUILD_NAME.replace(" ", "_")
-		GUILD_NAME = sanitise_string(GUILD_NAME)
-
-		try:
-			utcnow_timestamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d_%H_%M_%S")
-			with open("discordLog_{}_{}_{}.{}".format(CHANNEL_OR_GUILD_ID, GUILD_NAME, utcnow_timestamp, FILE_EXTENSION), "a+", encoding="utf-8") as outFile:
-				for line in sortedArray:
-					outFile.write("{}\n".format(line))
-		except Exception as e:
-			print("Error writing to file ", e)
-			print("Dumping instead")
-			
-			with open("discordLog_{}_{}".format(CHANNEL_OR_GUILD_ID, FILE_EXTENSION), "a+", encoding="utf-8") as outFile:
-				for line in sortedArray:
-					outFile.write("{}\n".format(line))
-
-	else: 
-		#only a single channel/DM
-		for channel_id in CHANNEL_IDS:
-			fetchMessages(channel_id, is_json_format, False)
-
-	writeQueue.join()
-	print("Work complete!")
+    main()
