@@ -1,5 +1,0 @@
-alive_progress
-emoji
-httpx
-arrow
-loguru
