@@ -1,5 +1,6 @@
 import datetime
 import json
+import os
 import threading
 
 import arrow
@@ -31,6 +32,34 @@ def test_persistent_server_error_raises(mock_api):
     mock_api(lambda request: httpx.Response(500))
     with pytest.raises(retriever.DiscordApiError):
         retriever.request_api_data("https://discord.com/api/v9/x")
+
+
+@pytest.mark.parametrize("status", [500, 502, 520, 522, 524])
+def test_transient_server_and_edge_errors_are_retried(mock_api, status):
+    """Discord sits behind Cloudflare, whose 52x blips used to truncate a channel."""
+    attempts = {"n": 0}
+
+    def handler(request):
+        attempts["n"] += 1
+        if attempts["n"] < 3:
+            return httpx.Response(status)
+        return httpx.Response(200, json={"ok": True})
+
+    mock_api(handler)
+    assert retriever.request_api_data("https://discord.com/api/v9/x") == {"ok": True}
+    assert attempts["n"] == 3
+
+
+def test_server_advice_beyond_our_backoff_cap_is_honoured():
+    """Sleeping shorter than asked just spends another attempt on a guaranteed 429."""
+    response = httpx.Response(429, headers={"retry-after": "300"})
+    assert retriever.retry_delay(response, attempt=1) == 300.0
+
+
+def test_server_advice_is_still_bounded():
+    """A garbage or hostile retry-after header must not park a run for hours."""
+    response = httpx.Response(429, headers={"retry-after": "999999"})
+    assert retriever.retry_delay(response, attempt=1) == retriever.MAX_SERVER_DELAY
 
 
 @pytest.mark.parametrize("status", [401, 403, 404])
@@ -169,21 +198,161 @@ def test_writer_failure_is_recorded_and_does_not_hang(tmp_path):
 
 
 def test_long_guild_name_is_truncated_to_a_usable_filename(tmp_path):
-    name = retriever.worker_filename("600000000000000005", "A" * 400, "jsonl")
-    assert len(name.encode()) <= retriever.MAX_FILENAME_BYTES
-    (tmp_path / name).write_text("works")  # the real proof: it can actually be created
+    path = retriever.worker_filename("600000000000000005", "A" * 400, "jsonl")
+    # The 255-byte cap is per path component, so it is the name that has to fit.
+    assert len(os.path.basename(path).encode()) <= retriever.MAX_FILENAME_BYTES
+    target = tmp_path / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("works")  # the real proof: it can actually be created
 
 
 def test_truncation_does_not_split_multibyte_characters():
-    name = retriever.worker_filename("600000000000000005", "日本語" * 200, "jsonl")
+    path = retriever.worker_filename("600000000000000005", "日本語" * 200, "jsonl")
+    name = os.path.basename(path)
     assert len(name.encode()) <= retriever.MAX_FILENAME_BYTES
     name.encode("utf-8").decode("utf-8")  # would raise if a character were cut in half
 
 
 def test_filename_keeps_id_and_extension():
-    name = retriever.worker_filename("123", "general", "jsonl")
-    assert name.startswith("discord_log_123_")
-    assert name.endswith(".jsonl")
+    path = retriever.worker_filename("123", "general", "jsonl")
+    assert os.path.basename(path).startswith("discord_log_123_")
+    assert path.endswith(".jsonl")
+
+
+def test_logs_default_into_the_log_directory():
+    assert retriever.worker_filename("123", "general", "jsonl").startswith(
+        f"{retriever.DEFAULT_LOG_DIR}{os.sep}"
+    )
+
+
+def test_an_empty_directory_means_the_working_directory():
+    """The escape hatch behind --output-dir '', so output can still land in cwd."""
+    assert os.sep not in retriever.worker_filename("123", "general", "jsonl", "")
+
+
+# --- channel metadata and counts -----------------------------------------------------
+
+
+def test_describe_channel_returns_name_dm_flag_and_guild_in_one_request(mock_api):
+    """The channel object carries all three; asking separately would double the calls."""
+    calls = []
+
+    def handler(request):
+        calls.append(str(request.url))
+        return httpx.Response(200, json={"name": "general", "guild_id": "77"})
+
+    mock_api(handler)
+    assert retriever.describe_channel("100") == ("general", 0, "77", None)
+    assert len(calls) == 1
+
+
+def test_describe_channel_handles_a_dm(mock_api):
+    mock_api(lambda request: httpx.Response(200, json={"recipients": [{"username": "bob"}]}))
+    assert retriever.describe_channel("100") == ("bob", 1, None, None)
+
+
+def test_unnamed_group_dm_is_labelled_by_its_members(mock_api):
+    """Group DM objects carry name: null until someone sets one - which is the default.
+
+    The old key-presence check saw the null name and returned it, and the run crashed
+    building a filename from None.
+    """
+    mock_api(
+        lambda request: httpx.Response(
+            200,
+            json={
+                "type": 3,
+                "name": None,
+                "recipients": [{"username": "alice"}, {"username": "bob"}],
+            },
+        )
+    )
+    name, is_dm, guild_id, _ = retriever.describe_channel("100")
+
+    assert (is_dm, guild_id) == (1, None)
+    assert "alice" in name and "bob" in name
+    # The end of the path that used to crash: the name must survive filename building.
+    assert retriever.worker_filename("100", name, "jsonl")
+
+
+def test_named_group_dm_keeps_its_name_and_counts_as_a_dm(mock_api):
+    """The type field decides DM-ness; a group DM with a name is still not a guild."""
+    mock_api(
+        lambda request: httpx.Response(
+            200, json={"type": 3, "name": "the gang", "recipients": [{"username": "alice"}]}
+        )
+    )
+    assert retriever.describe_channel("100") == ("the gang", 1, None, None)
+
+
+def test_group_dm_with_no_recipients_still_gets_a_name(mock_api):
+    """Everyone else has left: recipients is present but empty, and must not IndexError."""
+    mock_api(lambda request: httpx.Response(200, json={"type": 3, "name": None, "recipients": []}))
+    name, is_dm, _, _ = retriever.describe_channel("100")
+    assert name
+    assert is_dm == 1
+
+
+def test_null_named_guild_channel_gets_a_placeholder(mock_api):
+    mock_api(lambda request: httpx.Response(200, json={"type": 0, "name": None, "guild_id": "1"}))
+    assert retriever.describe_channel("100") == ("Unknown Channel", 0, "1", None)
+
+
+def test_describe_channel_carries_last_message_id_as_an_int(mock_api):
+    """The planner compares it against the log's cursor, so it must arrive parsed."""
+    mock_api(
+        lambda request: httpx.Response(
+            200, json={"name": "general", "guild_id": "77", "last_message_id": "1234"}
+        )
+    )
+    assert retriever.describe_channel("100").last_message_id == 1234
+
+
+def test_unparsable_last_message_id_reads_as_unknown(mock_api):
+    """Garbage must fall back to "no idea", which upstream treats as not idle."""
+    mock_api(
+        lambda request: httpx.Response(
+            200, json={"name": "general", "guild_id": "77", "last_message_id": "not-a-snowflake"}
+        )
+    )
+    assert retriever.describe_channel("100").last_message_id is None
+
+
+def test_message_count_bounds_the_search_by_snowflake(mock_api):
+    """min_id is what lets a top-up estimate only what is new."""
+    seen = []
+
+    def handler(request):
+        seen.append(str(request.url))
+        return httpx.Response(200, json={"total_results": 42})
+
+    mock_api(handler)
+    count = retriever.get_message_count("100", "channel", guild_id="77", min_id=1099)
+
+    assert count == 42
+    assert "min_id=1099" in seen[0]
+    assert "channel_id=100" in seen[0]
+
+
+def test_message_count_omits_min_id_when_unbounded(mock_api):
+    seen = []
+
+    def handler(request):
+        seen.append(str(request.url))
+        return httpx.Response(200, json={"total_results": 7})
+
+    mock_api(handler)
+    retriever.get_message_count("100", "channel", guild_id="77")
+    assert "min_id" not in seen[0]
+
+
+def test_message_count_separates_unavailable_from_genuinely_zero(mock_api):
+    """A failed request and an empty channel look alike unless they are kept apart."""
+    mock_api(lambda request: httpx.Response(403))
+    assert retriever.get_message_count("100", "channel", guild_id="77") is None
+
+    mock_api(lambda request: httpx.Response(200, json={"total_results": 0}))
+    assert retriever.get_message_count("100", "channel", guild_id="77") == 0
 
 
 # --- snowflakes ---------------------------------------------------------------------
@@ -214,6 +383,50 @@ def test_message_without_id_does_not_crash():
     assert "general" in line  # one malformed message must not kill the run
 
 
+def test_placeholder_timestamp_survives_the_merge_sort():
+    """The old "0000-00-00" placeholder crashed strptime in the merged-file sort -
+    a defensive placeholder that itself destroyed the merged file at the end of a run."""
+    line = retriever.parse_jsonmsg_to_text({"content": "x"}, "general")
+    assert retriever.merge_sort_key(line) == datetime.datetime(1970, 1, 1)
+
+
+def test_merge_sort_tolerates_a_malformed_line():
+    """A crash in the sort key would lose the whole merged file; an odd line first does not."""
+    real = retriever.parse_jsonmsg_to_text(message(1191168914227200000), "general")
+    ordered = sorted(["complete garbage", real], key=retriever.merge_sort_key)
+    assert ordered == ["complete garbage", real]
+
+
+def test_message_without_id_mid_page_does_not_end_the_walk(mock_api):
+    """The cursor is computed from the ids that exist; the odd message is still kept."""
+    state = {"page": 0}
+
+    def handler(request):
+        state["page"] += 1
+        if state["page"] == 1:
+            # Newest-first, as Discord sends them, with a malformed one in the middle.
+            return httpx.Response(200, json=[message(1002), {"content": "no id"}, message(1001)])
+        return httpx.Response(200, json=[])
+
+    mock_api(handler)
+    pages = list(retriever.iter_message_pages("100", 999))
+
+    flattened = [m for page in pages for m in page]
+    assert {m.get("id") for m in flattened} == {"1001", "1002", None}
+
+
+def test_page_of_only_idless_messages_stops_cleanly(mock_api):
+    calls = {"n": 0}
+
+    def handler(request):
+        calls["n"] += 1
+        return httpx.Response(200, json=[{"content": "no id"}])
+
+    mock_api(handler)
+    assert list(retriever.iter_message_pages("100", 999)) == []
+    assert calls["n"] < 5, "an unusable page must stop the walk, not spin it"
+
+
 def test_attachments_are_appended():
     msg = message(1191168914227200000)
     msg["attachments"] = [{"url": "https://cdn.discordapp.com/a.png"}]
@@ -234,6 +447,159 @@ def test_only_message_bearing_channels_are_returned(mock_api):
     ]
     mock_api(lambda request: httpx.Response(200, json=channels))
     assert retriever.get_channels("1") == ["10", "12", "14"]
+
+
+def test_a_failed_channel_listing_raises_instead_of_reading_as_empty(mock_api):
+    """[] from a failed listing is how a guild run exits 0 having fetched nothing."""
+    mock_api(lambda request: httpx.Response(500))
+    with pytest.raises(retriever.DiscordApiError):
+        retriever.get_channels("1")
+
+
+# --- thread listings ------------------------------------------------------------------
+
+
+def test_archived_threads_are_walked_through_pagination(mock_api):
+    calls = []
+
+    def handler(request):
+        url = str(request.url)
+        calls.append(url)
+        if "before=" not in url:
+            return httpx.Response(
+                200,
+                json={
+                    "threads": [
+                        {
+                            "id": "900",
+                            "thread_metadata": {"archive_timestamp": "2024-06-01T00:00:00+00:00"},
+                        }
+                    ],
+                    "has_more": True,
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "threads": [
+                    {
+                        "id": "800",
+                        "thread_metadata": {"archive_timestamp": "2024-05-01T00:00:00+00:00"},
+                    }
+                ],
+                "has_more": False,
+            },
+        )
+
+    mock_api(handler)
+    assert [t.id for t in retriever.get_archived_threads("10")] == ["900", "800"]
+    # The cursor is an ISO timestamp; an unencoded "+" would decode as a space.
+    assert "%2B00%3A00" in calls[1]
+
+
+def test_stuck_archive_cursor_does_not_loop_forever(mock_api):
+    calls = []
+
+    def handler(request):
+        calls.append(1)
+        return httpx.Response(
+            200,
+            json={
+                "threads": [{"id": "900", "thread_metadata": {"archive_timestamp": "same"}}],
+                "has_more": True,
+            },
+        )
+
+    mock_api(handler)
+    assert [t.id for t in retriever.get_archived_threads("10")] == ["900"]
+    assert len(calls) < 5, "should bail out, not hammer the API"
+
+
+def test_active_threads_can_be_filtered_by_parent(mock_api):
+    mock_api(
+        lambda request: httpx.Response(
+            200,
+            json={
+                "threads": [
+                    {"id": "900", "parent_id": "10"},
+                    {"id": "901", "parent_id": "20"},
+                ]
+            },
+        )
+    )
+    assert [t.id for t in retriever.get_active_threads("1")] == ["900", "901"]
+    assert [t.id for t in retriever.get_active_threads("1", parent_id="10")] == ["900"]
+
+
+def test_collect_threads_reports_failures_and_skips_denials(mock_api):
+    """A 403 channel is quietly skipped; an API failure must be surfaced, not swallowed."""
+
+    def handler(request):
+        url = str(request.url)
+        if url.split("?")[0].endswith("/threads/active"):
+            return httpx.Response(200, json={"threads": [{"id": "900"}]})
+        if "/channels/20/" in url:
+            return httpx.Response(403)
+        if "/channels/30/" in url:
+            return httpx.Response(500)
+        return httpx.Response(200, json={"threads": [{"id": "800"}], "has_more": False})
+
+    mock_api(handler)
+    channels = [{"id": "10", "type": 0}, {"id": "20", "type": 0}, {"id": "30", "type": 0}]
+    threads, failures = retriever.collect_threads("1", channels)
+
+    assert [t.id for t in threads] == ["900", "800"]
+    assert len(failures) == 1
+    assert "30" in failures[0]
+
+
+def test_thread_listings_keep_the_last_message_id(mock_api):
+    """The revival signal, taken from a listing the top-up already walks every run."""
+
+    def handler(request):
+        if str(request.url).split("?")[0].endswith("/threads/active"):
+            return httpx.Response(
+                200,
+                json={"threads": [{"id": "900", "type": 11, "last_message_id": "12345"}]},
+            )
+        return httpx.Response(200, json={"threads": [], "has_more": False})
+
+    mock_api(handler)
+    threads, _ = retriever.collect_threads("1", [])
+
+    assert threads == [retriever.ThreadSummary("900", 12345, True)]
+
+
+def test_a_thread_listing_without_a_type_is_still_trusted_as_a_thread(mock_api):
+    """These endpoints return threads by definition, so a missing type is not a doubt."""
+
+    def handler(request):
+        if str(request.url).split("?")[0].endswith("/threads/active"):
+            return httpx.Response(200, json={"threads": [{"id": "900"}]})
+        return httpx.Response(200, json={"threads": [], "has_more": False})
+
+    mock_api(handler)
+    threads, _ = retriever.collect_threads("1", [])
+
+    assert threads[0].is_thread is True
+    assert threads[0].last_message_id is None, "absent means no idea, never nothing"
+
+
+def test_an_active_thread_wins_over_its_archived_duplicate(mock_api):
+    """First record wins and the active listing runs first, so the fresher one survives."""
+
+    def handler(request):
+        if str(request.url).split("?")[0].endswith("/threads/active"):
+            return httpx.Response(200, json={"threads": [{"id": "900", "last_message_id": "999"}]})
+        return httpx.Response(
+            200,
+            json={"threads": [{"id": "900", "last_message_id": "111"}], "has_more": False},
+        )
+
+    mock_api(handler)
+    threads, _ = retriever.collect_threads("1", [{"id": "10", "type": 0}])
+
+    assert [t.last_message_id for t in threads] == [999]
 
 
 # --- the search endpoint must not gate retrieval --------------------------------------
@@ -324,10 +690,33 @@ def test_guild_run_writes_exactly_one_non_empty_file(guild_api, monkeypatch, tmp
 
     assert run_main() == 0, "a clean run must exit 0"
 
-    produced = list(tmp_path.iterdir())
+    # Logs land in the log directory, not scattered across the working directory.
+    assert list(tmp_path.iterdir()) == [tmp_path / retriever.DEFAULT_LOG_DIR]
+    produced = list((tmp_path / retriever.DEFAULT_LOG_DIR).iterdir())
     assert len(produced) == 1, f"expected one output file, found {[p.name for p in produced]}"
     assert produced[0].stat().st_size > 0, "output file must not be empty"
     assert len(produced[0].read_text().splitlines()) == 20, "both channels should be present"
+
+
+def test_output_dir_can_be_overridden(guild_api, monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        "sys.argv", ["prog", "600000000000000005", "json", "guild", "--output-dir", "elsewhere"]
+    )
+    assert run_main() == 0
+
+    assert list(tmp_path.iterdir()) == [tmp_path / "elsewhere"]
+    assert len(list((tmp_path / "elsewhere").iterdir())) == 1
+
+
+def test_a_run_that_writes_nothing_leaves_no_directory(monkeypatch, tmp_path, mock_api):
+    """The lazy-open rule extends to the directory: no output, no artefacts at all."""
+    mock_api(paging_handler([]))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["prog", "100", "json", "channel"])
+
+    run_main()
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_txt_guild_output_is_chronologically_sorted(guild_api, monkeypatch, tmp_path):
@@ -335,7 +724,7 @@ def test_txt_guild_output_is_chronologically_sorted(guild_api, monkeypatch, tmp_
     monkeypatch.setattr("sys.argv", ["prog", "600000000000000005", "txt", "guild"])
     assert run_main() == 0
 
-    lines = next(tmp_path.iterdir()).read_text().splitlines()
+    lines = next((tmp_path / retriever.DEFAULT_LOG_DIR).iterdir()).read_text().splitlines()
     stamps = [line.split("]")[0] for line in lines]
     assert stamps == sorted(stamps)
 
@@ -345,8 +734,196 @@ def test_json_guild_output_is_valid_jsonl(guild_api, monkeypatch, tmp_path):
     monkeypatch.setattr("sys.argv", ["prog", "600000000000000005", "json", "guild"])
     assert run_main() == 0
 
-    for line in next(tmp_path.iterdir()).read_text().splitlines():
+    for line in next((tmp_path / retriever.DEFAULT_LOG_DIR).iterdir()).read_text().splitlines():
         assert "id" in json.loads(line)
+
+
+def test_failed_channel_listing_makes_the_guild_run_exit_nonzero(monkeypatch, tmp_path):
+    """A guild whose channels cannot be listed must not exit 0 having read nothing."""
+    monkeypatch.setattr(
+        retriever,
+        "build_client",
+        lambda token: httpx.Client(
+            transport=httpx.MockTransport(lambda request: httpx.Response(500)), timeout=5
+        ),
+    )
+    monkeypatch.setenv("DISCORD_TOKEN", "test")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["prog", "600000000000000005", "json", "guild"])
+
+    assert run_main() == 1
+    assert list(tmp_path.iterdir()) == [], "no output file should pretend to be the guild"
+
+
+def install_client(monkeypatch, handler):
+    monkeypatch.setattr(
+        retriever,
+        "build_client",
+        lambda token: httpx.Client(transport=httpx.MockTransport(handler), timeout=5),
+    )
+    monkeypatch.setenv("DISCORD_TOKEN", "test")
+
+
+def test_guild_run_includes_thread_messages(monkeypatch, tmp_path):
+    """Active and archived threads are fetched like channels, so nothing in them is lost."""
+    live = [message(i, channel_id="10") for i in range(1000, 1005)]
+    live += [message(i, channel_id="900") for i in range(2000, 2003)]  # active thread
+    live += [message(i, channel_id="800") for i in range(3000, 3002)]  # archived thread
+    pager = paging_handler(live)
+
+    def handler(request):
+        url = str(request.url)
+        if url.split("?")[0].endswith("/threads/active"):
+            return httpx.Response(200, json={"threads": [{"id": "900", "parent_id": "10"}]})
+        if "/threads/archived/public" in url and "/channels/10/" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "threads": [
+                        {
+                            "id": "800",
+                            "thread_metadata": {"archive_timestamp": "2024-01-01T00:00:00+00:00"},
+                        }
+                    ],
+                    "has_more": False,
+                },
+            )
+        if "/guilds/" in url and url.split("?")[0].endswith("/channels"):
+            return httpx.Response(200, json=[{"id": "10", "type": 0}])
+        if "/guilds/" in url and "/messages" not in url:
+            return httpx.Response(200, json={"name": "TestGuild"})
+        return pager(request)
+
+    install_client(monkeypatch, handler)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["prog", "1", "json", "guild"])
+
+    assert run_main() == 0
+    produced = next((tmp_path / retriever.DEFAULT_LOG_DIR).iterdir())
+    ids = {json.loads(line)["id"] for line in produced.read_text().splitlines()}
+    assert ids == {str(i) for i in [*range(1000, 1005), *range(2000, 2003), *range(3000, 3002)]}
+
+
+def test_forum_content_is_reached_through_its_threads(monkeypatch, tmp_path):
+    """A forum cannot be asked for messages itself; its posts are threads."""
+    posts = [message(i, channel_id="800") for i in range(3000, 3003)]
+    pager = paging_handler(posts)
+
+    def handler(request):
+        url = str(request.url)
+        if "/threads/archived/public" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "threads": [
+                        {
+                            "id": "800",
+                            "thread_metadata": {"archive_timestamp": "2024-01-01T00:00:00+00:00"},
+                        }
+                    ],
+                    "has_more": False,
+                },
+            )
+        if "/guilds/" in url and url.split("?")[0].endswith("/channels"):
+            return httpx.Response(200, json=[{"id": "50", "type": 15}])  # forum only
+        if "/guilds/" in url and "/messages" not in url:
+            return httpx.Response(200, json={"name": "TestGuild"})
+        return pager(request)
+
+    install_client(monkeypatch, handler)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["prog", "1", "json", "guild"])
+
+    assert run_main() == 0
+    produced = next((tmp_path / retriever.DEFAULT_LOG_DIR).iterdir())
+    ids = {json.loads(line)["id"] for line in produced.read_text().splitlines()}
+    assert ids == {str(i) for i in range(3000, 3003)}
+
+
+def test_channel_run_includes_its_own_threads_only(monkeypatch, tmp_path):
+    live = [message(i, channel_id="10") for i in range(1000, 1003)]
+    live += [message(i, channel_id="900") for i in range(2000, 2002)]
+    live += [message(i, channel_id="901") for i in range(4000, 4002)]  # another channel's
+    pager = paging_handler(live)
+
+    def handler(request):
+        url = str(request.url)
+        if url.split("?")[0].endswith("/threads/active"):
+            return httpx.Response(
+                200,
+                json={
+                    "threads": [
+                        {"id": "900", "parent_id": "10"},
+                        {"id": "901", "parent_id": "20"},
+                    ]
+                },
+            )
+        if url.split("?")[0].endswith("/channels/10"):
+            return httpx.Response(200, json={"name": "general", "type": 0, "guild_id": "1"})
+        if "/guilds/" in url and "/messages" not in url:
+            return httpx.Response(200, json={"name": "TestGuild"})
+        return pager(request)
+
+    install_client(monkeypatch, handler)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["prog", "10", "json", "channel"])
+
+    assert run_main() == 0
+    produced = next((tmp_path / retriever.DEFAULT_LOG_DIR).iterdir())
+    ids = {json.loads(line)["id"] for line in produced.read_text().splitlines()}
+    assert ids == {str(i) for i in [*range(1000, 1003), *range(2000, 2002)]}
+
+
+def test_failed_thread_listing_marks_the_run_incomplete(monkeypatch, tmp_path):
+    """Messages still arrive, but the run must not claim to be a complete archive."""
+    live = [message(i, channel_id="10") for i in range(1000, 1003)]
+    pager = paging_handler(live)
+
+    def handler(request):
+        url = str(request.url)
+        if "/threads/" in url:
+            return httpx.Response(500)
+        if "/guilds/" in url and url.split("?")[0].endswith("/channels"):
+            return httpx.Response(200, json=[{"id": "10", "type": 0}])
+        if "/guilds/" in url and "/messages" not in url:
+            return httpx.Response(200, json={"name": "TestGuild"})
+        return pager(request)
+
+    install_client(monkeypatch, handler)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["prog", "1", "json", "guild"])
+
+    assert run_main() == 1
+    produced = next((tmp_path / retriever.DEFAULT_LOG_DIR).iterdir())
+    assert len(produced.read_text().splitlines()) == 3, "channel messages are still kept"
+
+
+def test_unnamed_group_dm_run_writes_a_log(monkeypatch, tmp_path):
+    """End to end through main(): the exact input that used to crash before fetching."""
+    live = [message(i, channel_id="300") for i in range(1000, 1003)]
+    pager = paging_handler(live)
+
+    def handler(request):
+        url = str(request.url)
+        if url.split("?")[0].endswith("/channels/300"):
+            return httpx.Response(
+                200,
+                json={
+                    "type": 3,
+                    "name": None,
+                    "recipients": [{"username": "alice"}, {"username": "bob"}],
+                },
+            )
+        return pager(request)
+
+    install_client(monkeypatch, handler)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["prog", "300", "json", "dm"])
+
+    assert run_main() == 0
+    produced = next((tmp_path / retriever.DEFAULT_LOG_DIR).iterdir())
+    assert len(produced.read_text().splitlines()) == 3
+    assert "alice" in produced.name
 
 
 def test_missing_token_exits_with_a_clear_error(monkeypatch):
@@ -362,3 +939,24 @@ def test_missing_token_exits_with_a_clear_error(monkeypatch):
 def test_every_timeout_phase_is_bounded():
     t = retriever.DEFAULT_TIMEOUT
     assert None not in (t.connect, t.read, t.write, t.pool)
+
+
+# --- the sign-off -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("size", "expected"),
+    [
+        (0, "0 B"),
+        (575, "575 B"),
+        (1024, "1.0 KiB"),
+        (3575, "3.5 KiB"),
+        (241_300_000, "230.1 MiB"),
+        (1024**3, "1.0 GiB"),
+        (5 * 1024**4, "5.0 TiB"),
+        # Past the last unit it keeps counting in TiB rather than inventing one.
+        (2500 * 1024**4, "2,500.0 TiB"),
+    ],
+)
+def test_human_size_is_readable_at_every_scale(size, expected):
+    assert retriever.human_size(size) == expected

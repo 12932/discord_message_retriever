@@ -1,13 +1,21 @@
 """Top-ups: fetch what is new, never re-fetch what is already logged."""
 
 import json
+import threading
 
 import httpx
 import pytest
 
-from discord_message_retriever import logfile, retriever, topup
+from discord_message_retriever import attachments, dormancy, logfile, retriever, topup
 
-from .conftest import message, paging_handler
+from .conftest import (
+    blob_for,
+    make_image_bytes,
+    message,
+    paging_handler,
+    snowflake_at,
+    thread_object,
+)
 
 LOGGED = [message(i) for i in range(1000, 1100)]
 
@@ -33,6 +41,45 @@ def test_latest_is_unaffected_by_log_ordering():
     forwards = logfile.latest_by_channel([message(i) for i in range(1000, 1010)])
     backwards = logfile.latest_by_channel([message(i) for i in range(1009, 999, -1)])
     assert forwards == backwards
+
+
+def test_scan_log_streams_the_high_water_marks(tmp_path):
+    """One pass, no materialised log: just the count and each channel's newest id."""
+    messages = [message(i, channel_id="10") for i in (500, 900, 700)]
+    messages += [message(i, channel_id="20") for i in (100, 300)]
+    path = write_log(tmp_path, messages)
+
+    total, latest = logfile.scan_log(path)
+
+    assert total == 5
+    assert latest == {"10": 900, "20": 300}
+
+
+def test_scan_log_rejects_an_unusable_log(tmp_path):
+    path = tmp_path / "junk.jsonl"
+    path.write_text("junk\n")
+    with pytest.raises(SystemExit):
+        logfile.scan_log(str(path))
+
+
+def test_scan_log_skips_lines_that_only_look_like_messages(tmp_path):
+    """Valid JSON that is not a usable message must cost its line, not the run.
+
+    A JSON string containing "id" and "channel_id" passes an `in` check by substring;
+    a non-numeric id would crash the cursor arithmetic hours later. Both are junk.
+    """
+    path = tmp_path / "log.jsonl"
+    lines = [
+        json.dumps(message(1000)),
+        '"idchannel_id"',
+        json.dumps({"id": "not-a-number", "channel_id": "100"}),
+        json.dumps({"id": None, "channel_id": "100"}),
+    ]
+    path.write_text("\n".join(lines) + "\n")
+
+    total, latest = logfile.scan_log(str(path))
+
+    assert (total, latest) == (1, {"100": 1000})
 
 
 # --- fetching only what is new -------------------------------------------------------
@@ -90,12 +137,266 @@ def test_api_failure_is_reported_as_truncated(mock_api):
     assert count > 0, "whatever was fetched is still kept"
 
 
+# --- estimating how much is new ------------------------------------------------------
+
+
+def test_plan_estimates_only_what_is_new(mock_api):
+    """The cursor bounds the search, so the estimate covers new messages, not the log."""
+    live = LOGGED + [message(i) for i in range(1100, 1130)]
+    mock_api(paging_handler(live))
+
+    plan, estimated, _ = topup.plan_targets({"100": (1099, False)})
+
+    assert estimated == 30, "should count what is past the cursor, not all 130"
+    assert [(cid, after, is_new) for cid, after, is_new, _ in plan] == [("100", 1099, False)]
+
+
+def test_plan_estimate_tracks_the_cursor(mock_api):
+    """A cursor further along must estimate less, or it is not using min_id at all."""
+    live = LOGGED + [message(i) for i in range(1100, 1130)]
+    mock_api(paging_handler(live))
+
+    _, from_far_back, _ = topup.plan_targets({"100": (1049, False)})
+    _, from_recent, _ = topup.plan_targets({"100": (1119, False)})
+
+    assert from_far_back == 80
+    assert from_recent == 10
+
+
+def test_plan_reports_nothing_when_there_is_nothing_new(mock_api, captured_logs):
+    """An idle channel is a real answer, not a missing one - it must not be apologised for."""
+    mock_api(paging_handler(list(LOGGED)))
+    _, estimated, _ = topup.plan_targets({"100": (1099, False)})
+
+    assert estimated == 0
+    assert not any("No estimate" in line for line in captured_logs)
+
+
+def test_plan_says_so_when_a_count_could_not_be_obtained(mock_api, captured_logs):
+    """The distinction only earns its keep if the restricted case is still reported.
+
+    The cursor sits below the channel's newest message on purpose: an up-to-date
+    channel would skip the search as idle and never reach the restriction.
+    """
+
+    def handler(request):
+        if "/messages/search" in str(request.url):
+            return httpx.Response(403)
+        return paging_handler(list(LOGGED))(request)
+
+    mock_api(handler)
+    topup.plan_targets({"100": (1090, False)})
+
+    assert any("No estimate" in line for line in captured_logs)
+
+
+def test_plan_survives_a_channel_whose_search_is_restricted(mock_api):
+    """Search needs permissions listing does not; a missing count must not stop the run."""
+
+    def handler(request):
+        if "/messages/search" in str(request.url):
+            return httpx.Response(403)
+        return paging_handler(LOGGED + [message(1100)])(request)
+
+    mock_api(handler)
+    plan, estimated, _ = topup.plan_targets({"100": (1099, False)})
+
+    assert estimated == 0, "an unavailable count reads as unknown, and the bar goes unbounded"
+    assert len(plan) == 1, "the channel is still queued for fetching"
+
+
+def test_plan_does_not_search_a_channel_with_no_guild(mock_api):
+    """Without a guild there is no search URL to build, so it must not try."""
+    searched = []
+
+    def handler(request):
+        url = str(request.url)
+        if "/messages/search" in url:
+            searched.append(url)
+            return httpx.Response(200, json={"total_results": 5})
+        if "/channels/" in url and "/messages" not in url:
+            return httpx.Response(200, json={"name": "orphan"})  # no guild_id
+        return httpx.Response(200, json=[])
+
+    mock_api(handler)
+    _, estimated, _ = topup.plan_targets({"100": (1099, False)})
+
+    assert searched == []
+    assert estimated == 0
+
+
+def test_estimate_is_only_a_hint_and_never_limits_the_fetch(mock_api):
+    """An undercounting search must not stop messages being fetched."""
+
+    def handler(request):
+        if "/messages/search" in str(request.url):
+            return httpx.Response(200, json={"total_results": 1})  # badly wrong
+        return paging_handler(LOGGED + [message(i) for i in range(1100, 1130)])(request)
+
+    mock_api(handler)
+    _, estimated, _ = topup.plan_targets({"100": (1099, False)})
+    count, status = topup.topup_channel("100", after_id=1099)
+
+    assert estimated == 1
+    assert (count, status) == (30, "ok"), "all 30 arrive regardless of the estimate"
+
+
+# --- idle channels skip the search ---------------------------------------------------
+
+
+def searching_handler(inner):
+    """Wrap a handler, capturing every search URL it is asked for."""
+    searched = []
+
+    def handler(request):
+        url = str(request.url)
+        if "/messages/search" in url:
+            searched.append(url)
+        return inner(request)
+
+    return handler, searched
+
+
+def test_idle_channel_skips_the_search_but_is_still_planned(mock_api):
+    """last_message_id at the cursor means the search could only answer 0 - skip it."""
+    handler, searched = searching_handler(paging_handler(list(LOGGED)))
+    mock_api(handler)
+
+    plan, estimated, _ = topup.plan_targets({"100": (1099, False)})
+
+    assert searched == [], "nothing new, so the search must not be spent"
+    assert estimated == 0
+    assert [(cid, after) for cid, after, _, _ in plan] == [("100", 1099)]
+
+
+def test_an_active_channel_is_still_searched(mock_api):
+    handler, searched = searching_handler(paging_handler(LOGGED + [message(1100)]))
+    mock_api(handler)
+
+    _, estimated, _ = topup.plan_targets({"100": (1099, False)})
+
+    assert len(searched) == 1
+    assert estimated == 1
+
+
+def test_a_stale_idle_verdict_cannot_lose_messages(mock_api):
+    """last_message_id is a hint for the estimate, never a gate on the fetch."""
+    live = LOGGED + [message(i) for i in range(1100, 1106)]
+
+    def describe_lies(request):
+        url = str(request.url)
+        if "/channels/" in url and "/messages" not in url:
+            # A stale channel object: it claims nothing past the cursor.
+            return httpx.Response(
+                200, json={"name": "stale", "guild_id": "1", "last_message_id": "1099"}
+            )
+        return paging_handler(live)(request)
+
+    handler, searched = searching_handler(describe_lies)
+    mock_api(handler)
+
+    plan, estimated, _ = topup.plan_targets({"100": (1099, False)})
+    count, status = topup.topup_channel("100", after_id=1099)
+
+    assert searched == [] and estimated == 0, "the stale hint reads as nothing new"
+    assert len(plan) == 1, "but the channel is still fetched"
+    assert (count, status) == (6, "ok"), "and the fetch is the ground truth"
+
+
+def test_recheck_all_forces_the_search_on_idle_channels(mock_api):
+    handler, searched = searching_handler(paging_handler(list(LOGGED)))
+    mock_api(handler)
+
+    topup.plan_targets({"100": (1099, False)}, recheck_all=True)
+
+    assert len(searched) == 1, "--recheck-all must distrust the idle shortcut too"
+
+
+def test_idle_skip_is_reported_not_silent(mock_api, captured_logs):
+    mock_api(paging_handler(list(LOGGED)))
+    topup.plan_targets({"100": (1099, False)})
+
+    assert any("had nothing new since the log" in line for line in captured_logs)
+    assert not any("No estimate" in line for line in captured_logs), (
+        "an idle channel is a real answer, not a restricted search"
+    )
+
+
+def test_missing_last_message_id_falls_back_to_searching(mock_api, captured_logs):
+    """Absent or null means "no idea", and no idea must cost what it always cost."""
+
+    def describe_without_field(request):
+        url = str(request.url)
+        if "/channels/" in url and "/messages" not in url:
+            return httpx.Response(200, json={"name": "chan", "guild_id": "1"})
+        return paging_handler(list(LOGGED))(request)
+
+    handler, searched = searching_handler(describe_without_field)
+    mock_api(handler)
+
+    plan, estimated, _ = topup.plan_targets({"100": (1099, False)})
+
+    assert len(searched) == 1, "without the hint the search is the only source of a count"
+    assert estimated == 0
+    assert len(plan) == 1
+    assert not any("No estimate" in line for line in captured_logs), (
+        "search answered 0, which is a real answer and needs no apology"
+    )
+
+
+def test_an_idle_dm_skips_the_search_too(mock_api):
+    """DM search uses a different URL shape; neither shape may be requested."""
+
+    def dm_describe(request):
+        url = str(request.url)
+        if "/channels/" in url and "/messages" not in url:
+            return httpx.Response(
+                200,
+                json={
+                    "type": 1,
+                    "recipients": [{"username": "bob"}],
+                    "last_message_id": "1099",
+                },
+            )
+        return httpx.Response(200, json=[])
+
+    handler, searched = searching_handler(dm_describe)
+    mock_api(handler)
+
+    plan, estimated, _ = topup.plan_targets({"100": (1099, False)})
+
+    assert searched == []
+    assert (estimated, len(plan)) == (0, 1)
+
+
+def test_end_to_end_idle_run_never_touches_the_search(monkeypatch, tmp_path):
+    """The point of the feature: a run over an up-to-date log spends zero searches."""
+    inner = paging_handler(list(LOGGED))
+
+    def with_guild_name(request):
+        url = str(request.url)
+        if "/guilds/" in url and "/channels" not in url:
+            return httpx.Response(200, json={"name": "TestGuild"})
+        return inner(request)
+
+    handler, searched = searching_handler(with_guild_name)
+    install_topup_client(monkeypatch, handler)
+    log = write_log(tmp_path, LOGGED)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["prog", str(log)])
+
+    assert run_topup() == 0
+    assert searched == []
+
+
 # --- discovering channels added since the log ----------------------------------------
 
 
 def test_new_channels_are_found_and_read_from_the_start(mock_api):
     def handler(request):
         url = str(request.url)
+        if url.split("?")[0].endswith("/threads/active"):
+            return httpx.Response(200, json={"threads": []})
         if "/guilds/" in url and "/channels" in url:
             return httpx.Response(200, json=[{"id": "100", "type": 0}, {"id": "555", "type": 0}])
         if "/channels/" in url and "/messages" not in url:
@@ -103,16 +404,55 @@ def test_new_channels_are_found_and_read_from_the_start(mock_api):
         return httpx.Response(200, json=[])
 
     mock_api(handler)
-    guild_id, new = topup.discover_new_channels(["100"])
+    guild_id, new, failures, _ = topup.discover_new_channels(["100"])
 
     assert guild_id == "77"
     assert new == ["555"], "only the channel missing from the log"
+    assert failures == []
+
+
+def test_discovery_includes_threads_the_log_has_never_seen(mock_api):
+    def handler(request):
+        url = str(request.url)
+        if url.split("?")[0].endswith("/threads/active"):
+            return httpx.Response(200, json={"threads": [{"id": "900", "parent_id": "100"}]})
+        if "/guilds/" in url and "/channels" in url:
+            return httpx.Response(200, json=[{"id": "100", "type": 0}])
+        if "/channels/" in url and "/messages" not in url:
+            return httpx.Response(200, json={"name": "chan", "guild_id": "77"})
+        return httpx.Response(200, json=[])
+
+    mock_api(handler)
+    guild_id, new, failures, _ = topup.discover_new_channels(["100"])
+
+    assert new == ["900"], "the thread counts as new; the logged channel does not"
+    assert failures == []
+
+
+def test_discovery_reports_a_failed_listing_instead_of_shrugging(mock_api):
+    """A listing that failed must not read as a guild with nothing new in it."""
+
+    def handler(request):
+        url = str(request.url)
+        if "/guilds/" in url and "/channels" in url:
+            return httpx.Response(500)
+        if url.split("?")[0].endswith("/threads/active"):
+            return httpx.Response(200, json={"threads": []})
+        if "/channels/" in url and "/messages" not in url:
+            return httpx.Response(200, json={"name": "chan", "guild_id": "77"})
+        return httpx.Response(200, json=[])
+
+    mock_api(handler)
+    guild_id, new, failures, _ = topup.discover_new_channels(["100"])
+
+    assert guild_id == "77"
+    assert new == []
+    assert failures, "the caller must learn the listing failed"
 
 
 def test_discovery_degrades_gracefully_without_a_guild(mock_api):
     mock_api(lambda request: httpx.Response(200, json={"name": "dm"}))  # no guild_id
-    guild_id, new = topup.discover_new_channels(["100"])
-    assert (guild_id, new) == (None, [])
+    assert topup.discover_new_channels(["100"]) == (None, [], [], {})
 
 
 # --- end to end ----------------------------------------------------------------------
@@ -145,6 +485,60 @@ def run_topup():
     return 0
 
 
+def test_topup_fetches_attachments_for_the_new_messages(
+    monkeypatch, tmp_path, stub_download, threaded_pool
+):
+    """A top-up is a live fetch, so its URLs are freshly signed - same as the retriever."""
+    newest = message(1100)
+    newest["attachments"] = [
+        {
+            "id": "77",
+            "url": "https://cdn.discordapp.com/attachments/100/77/pic.png",
+            "filename": "pic.png",
+            "content_type": "image/png",
+            "size": 100,
+        }
+    ]
+    live = LOGGED + [newest]
+
+    def handler(request):
+        if "/guilds/" in str(request.url) and "/channels" not in str(request.url):
+            return httpx.Response(200, json={"name": "TestGuild"})
+        return paging_handler(live)(request)
+
+    monkeypatch.setattr(
+        topup,
+        "build_client",
+        lambda token: httpx.Client(transport=httpx.MockTransport(handler), timeout=5),
+    )
+    monkeypatch.setenv("DISCORD_TOKEN", "test")
+
+    log = write_log(tmp_path, LOGGED)
+    monkeypatch.chdir(tmp_path)
+    calls = stub_download({newest["attachments"][0]["url"]: make_image_bytes()})
+    monkeypatch.setattr(
+        "sys.argv",
+        ["prog", str(log), "--download-attachments", "--attachment-effort", "0"],
+    )
+
+    assert run_topup() == 0
+
+    # Only the new message's attachment was fetched; the 100 already-logged ones were not
+    # re-read, so nothing else could have been collected.
+    assert len(calls) == 1
+    outdir = tmp_path / attachments.DEFAULT_ATTACHMENT_DIR
+    assert blob_for(make_image_bytes(), outdir).exists()
+
+
+def test_topup_without_the_flag_fetches_no_attachments(topup_api, monkeypatch, tmp_path):
+    log = write_log(tmp_path, LOGGED)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["prog", str(log)])
+
+    assert run_topup() == 0
+    assert not (tmp_path / attachments.DEFAULT_ATTACHMENT_DIR).exists()
+
+
 def test_end_to_end_writes_only_the_new_messages(topup_api, monkeypatch, tmp_path):
     log = write_log(tmp_path, LOGGED)
     monkeypatch.chdir(tmp_path)
@@ -152,7 +546,11 @@ def test_end_to_end_writes_only_the_new_messages(topup_api, monkeypatch, tmp_pat
 
     assert run_topup() == 0
 
-    produced = [p for p in tmp_path.iterdir() if p.name.startswith("discord_topup_")]
+    produced = [
+        p
+        for p in (tmp_path / retriever.DEFAULT_LOG_DIR).iterdir()
+        if p.name.startswith("discord_topup_")
+    ]
     assert len(produced) == 1
     new_ids = [int(json.loads(line)["id"]) for line in produced[0].read_text().splitlines()]
     assert new_ids == list(range(1100, 1130))
@@ -180,6 +578,20 @@ def test_appended_log_is_a_valid_input_for_a_further_topup(topup_api, monkeypatc
 
     reloaded = logfile.load_log(log)
     assert logfile.latest_by_channel(reloaded) == {"100": 1129}
+
+
+def test_append_repairs_a_log_whose_final_line_has_no_newline(topup_api, monkeypatch, tmp_path):
+    """An interrupted writer can leave the last line unterminated; appending straight
+    onto it would glue the first new message to it and corrupt both."""
+    log = write_log(tmp_path, LOGGED)
+    log.write_text(log.read_text().rstrip("\n"))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["prog", str(log), "--append"])
+
+    assert run_topup() == 0
+
+    ids = [int(json.loads(line)["id"]) for line in log.read_text().splitlines()]
+    assert ids == list(range(1000, 1130)), "every line parses; nothing was glued together"
 
 
 def test_nothing_new_leaves_no_file_behind(monkeypatch, tmp_path):
@@ -232,7 +644,174 @@ def test_truncated_topup_exits_nonzero(monkeypatch, tmp_path):
     assert run_topup() == 1, "an incomplete top-up must not exit 0"
 
 
+def install_topup_client(monkeypatch, handler):
+    # topup imports build_client by name, so the binding to patch lives on topup.
+    monkeypatch.setattr(
+        topup,
+        "build_client",
+        lambda token: httpx.Client(transport=httpx.MockTransport(handler), timeout=5),
+    )
+    monkeypatch.setenv("DISCORD_TOKEN", "test")
+
+
+def test_new_channels_are_topped_up_by_default(monkeypatch, tmp_path):
+    """A channel created since the log was taken is fetched with no flag at all."""
+    live = LOGGED + [message(i, channel_id="555") for i in range(5000, 5003)]
+    pager = paging_handler(live)
+
+    def handler(request):
+        url = str(request.url)
+        if "/guilds/" in url and "/channels" not in url:
+            return httpx.Response(200, json={"name": "TestGuild"})
+        return pager(request)
+
+    install_topup_client(monkeypatch, handler)
+    log = write_log(tmp_path, LOGGED)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["prog", str(log)])
+
+    assert run_topup() == 0
+    produced = [
+        p
+        for p in (tmp_path / retriever.DEFAULT_LOG_DIR).iterdir()
+        if p.name.startswith("discord_topup_")
+    ]
+    ids = sorted(int(json.loads(line)["id"]) for line in produced[0].read_text().splitlines())
+    assert ids == list(range(5000, 5003)), "the new channel's history arrives unprompted"
+
+
+def test_new_threads_are_discovered_and_fetched(monkeypatch, tmp_path):
+    """A thread the log has never seen is read from its creation, like a new channel."""
+    live = LOGGED + [message(i, channel_id="900") for i in range(7000, 7002)]
+    pager = paging_handler(live)
+
+    def handler(request):
+        url = str(request.url)
+        if url.split("?")[0].endswith("/threads/active"):
+            return httpx.Response(200, json={"threads": [{"id": "900", "parent_id": "100"}]})
+        if "/guilds/" in url and "/channels" not in url:
+            return httpx.Response(200, json={"name": "TestGuild"})
+        return pager(request)
+
+    install_topup_client(monkeypatch, handler)
+    log = write_log(tmp_path, LOGGED)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["prog", str(log)])
+
+    assert run_topup() == 0
+    produced = [
+        p
+        for p in (tmp_path / retriever.DEFAULT_LOG_DIR).iterdir()
+        if p.name.startswith("discord_topup_")
+    ]
+    ids = sorted(int(json.loads(line)["id"]) for line in produced[0].read_text().splitlines())
+    assert ids == list(range(7000, 7002))
+
+
+def test_failed_discovery_makes_the_topup_exit_nonzero(monkeypatch, tmp_path):
+    """New channels may exist behind the failed listing, so the run is not complete."""
+    pager = paging_handler(list(LOGGED))
+
+    def handler(request):
+        url = str(request.url)
+        if "/guilds/" in url and url.split("?")[0].endswith("/channels"):
+            return httpx.Response(500)
+        if "/guilds/" in url and "/channels" not in url:
+            return httpx.Response(200, json={"name": "TestGuild"})
+        return pager(request)
+
+    install_topup_client(monkeypatch, handler)
+    log = write_log(tmp_path, LOGGED)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["prog", str(log)])
+
+    assert run_topup() == 1
+
+
+def test_interrupted_topup_saves_attachment_jobs_for_rescue(monkeypatch, tmp_path):
+    """--append moves the cursor past fetched messages; their URLs must survive a Ctrl-C.
+
+    Without the rescue file this is the one unrecoverable loss in the design: no later
+    top-up revisits those messages, and the CDN links expire within a day.
+    """
+    job = {
+        "message_id": "1100",
+        "attachment_id": "77",
+        "url": "https://cdn.discordapp.com/attachments/100/77/pic.png",
+        "filename": "pic.png",
+        "size": 1,
+        "kind": "image",
+    }
+    release = threading.Event()
+
+    def blocked_download(job_, outdir, settings_):
+        # Keeps the job unresolved when the interrupt lands, which is exactly the
+        # state the rescue file exists to save.
+        release.wait(timeout=10)
+        return job_, attachments.STATUS_FAILED, "released after the run"
+
+    monkeypatch.setattr(attachments, "download_attachment", blocked_download)
+    monkeypatch.setattr(attachments, "DOWNLOAD_ABANDON_GRACE", 0.05)
+
+    def fake_topup_channel(channel_id, after_id, bar=None, pipeline=None):
+        pipeline.submit([job])
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(topup, "topup_channel", fake_topup_channel)
+
+    pager = paging_handler(list(LOGGED))
+
+    def handler(request):
+        url = str(request.url)
+        if "/guilds/" in url and "/channels" not in url:
+            return httpx.Response(200, json={"name": "TestGuild"})
+        return pager(request)
+
+    install_topup_client(monkeypatch, handler)
+    log = write_log(tmp_path, LOGGED)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["prog", str(log), "--append", "--download-attachments"])
+
+    try:
+        assert run_topup() == 130
+    finally:
+        release.set()
+    rescue = tmp_path / "attachments.rescue.jsonl"
+    assert [json.loads(line) for line in rescue.read_text().splitlines()] == [job]
+
+
 # --- summary -------------------------------------------------------------------------
+
+
+def test_interrupt_during_planning_still_saves_and_summarises(monkeypatch, tmp_path, capsys):
+    """Planning is the long serial stretch on a big guild - exactly where Ctrl-C lands.
+
+    What the backoff learned there must survive, and the summary must still print,
+    or the interrupt throws away the very work the run existed to do.
+    """
+
+    def interrupted_plan(targets, backoff, recheck_all, **kwargs):
+        backoff.record_refusal("200")
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(topup, "plan_targets", interrupted_plan)
+
+    def handler(request):
+        url = str(request.url)
+        if "/guilds/" in url and "/channels" not in url:
+            return httpx.Response(200, json={"name": "TestGuild"})
+        return paging_handler(list(LOGGED))(request)
+
+    install_topup_client(monkeypatch, handler)
+    log = write_log(tmp_path, LOGGED)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["prog", str(log)])
+
+    assert run_topup() == 130
+
+    state = json.loads((tmp_path / ".data" / "channel_access.json").read_text())
+    assert "200" in state["channels"], "the refusal learned during planning is on disk"
+    assert "TOP-UP SUMMARY" in capsys.readouterr().out
 
 
 def test_summary_flags_incomplete_and_new_channels():
@@ -248,3 +827,497 @@ def test_summary_flags_incomplete_and_new_channels():
     assert "INCOMPLETE - run again" in text
     assert "no access" in text
     assert "46 new message(s)" in text
+
+
+def test_summary_in_append_mode_does_not_claim_no_file_was_written():
+    """With --append the "file" is the caller's own log, which very much exists."""
+    text = "\n".join(topup.build_summary([], 0, "log.jsonl", appending=True))
+    assert "no file written" not in text
+    assert "unchanged" in text
+
+
+# --- access backoff -------------------------------------------------------------------
+
+
+def test_hidden_channels_are_not_asked_about_twice(monkeypatch, tmp_path):
+    """The whole point: hidden channels cost requests once, not on every future run.
+
+    The real shape of the problem - a guild where some channels still work and a batch
+    have been hidden. After the first run learns which is which, the hidden ones must
+    cost nothing at all, because each one that reaches the search endpoint risks a 429
+    worth up to 75 minutes of `time.sleep` on a serial walk.
+    """
+    hidden = {"200", "300", "400"}
+    logged = [message(i, channel_id="100") for i in range(1000, 1100)]
+    logged += [message(1000 + n, channel_id=cid) for n, cid in enumerate(sorted(hidden))]
+    asked = []
+
+    def handler(request):
+        url = str(request.url)
+        if "/guilds/" in url and "/channels" not in url:
+            return httpx.Response(200, json={"name": "TestGuild"})
+        channel = (
+            url.split("/channels/")[1].split("/")[0].split("?")[0] if "/channels/" in url else ""
+        )
+        if channel in hidden:
+            asked.append(url)
+            return httpx.Response(403)
+        return paging_handler(logged)(request)
+
+    install_topup_client(monkeypatch, handler)
+    log = write_log(tmp_path, logged)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["prog", str(log)])
+
+    assert run_topup() == 0
+    first_run = len(asked)
+    assert first_run >= len(hidden), "the first run has to find out the hard way"
+
+    assert run_topup() == 0
+    assert len(asked) == first_run, "the second run must not ask about them at all"
+
+    # And the reason it did not ask is on disk, not a happy accident.
+    state = json.loads((tmp_path / ".data" / "channel_access.json").read_text())
+    assert set(state["channels"]) == hidden
+    assert all(entry["failures"] == 1 for entry in state["channels"].values())
+
+
+def test_recheck_all_ignores_the_schedule(monkeypatch, tmp_path):
+    """Regaining access must not mean waiting a month for the schedule to come round."""
+    asked = []
+
+    def handler(request):
+        url = str(request.url)
+        if "/guilds/" in url and "/channels" not in url:
+            return httpx.Response(200, json={"name": "TestGuild"})
+        if "/channels/100" in url and "/messages" not in url:
+            asked.append(url)
+            return httpx.Response(403)
+        return paging_handler(list(LOGGED))(request)
+
+    install_topup_client(monkeypatch, handler)
+    log = write_log(tmp_path, LOGGED)
+    monkeypatch.chdir(tmp_path)
+
+    monkeypatch.setattr("sys.argv", ["prog", str(log)])
+    assert run_topup() == 0
+    after_first = len(asked)
+
+    monkeypatch.setattr("sys.argv", ["prog", str(log), "--recheck-all"])
+    assert run_topup() == 0
+    assert len(asked) > after_first, "--recheck-all must ask regardless of the schedule"
+
+
+def test_regaining_access_clears_the_backoff(monkeypatch, tmp_path):
+    """A channel that answers is forgotten outright, not decremented."""
+    denied = {"value": True}
+
+    def handler(request):
+        url = str(request.url)
+        if "/guilds/" in url and "/channels" not in url:
+            return httpx.Response(200, json={"name": "TestGuild"})
+        if denied["value"] and "/channels/100" in url and "/messages" not in url:
+            return httpx.Response(403)
+        return paging_handler(LOGGED + [message(1100)])(request)
+
+    install_topup_client(monkeypatch, handler)
+    log = write_log(tmp_path, LOGGED)
+    monkeypatch.chdir(tmp_path)
+
+    monkeypatch.setattr("sys.argv", ["prog", str(log)])
+    assert run_topup() == 0
+    assert json.loads((tmp_path / ".data" / "channel_access.json").read_text())["channels"]
+
+    # Permissions come back; --recheck-all is how you say so without waiting.
+    denied["value"] = False
+    monkeypatch.setattr("sys.argv", ["prog", str(log), "--recheck-all"])
+    assert run_topup() == 0
+
+    state = json.loads((tmp_path / ".data" / "channel_access.json").read_text())
+    assert state["channels"] == {}, "one good answer wipes the record, not one step of it"
+
+
+def test_a_rate_limit_never_counts_as_lost_access(monkeypatch, tmp_path):
+    """The data-loss bug this feature could introduce, guarded directly.
+
+    A 429 means Discord is throttling us, not that the channel is gone. Recording it as
+    a refusal would silently stop reading a channel we can still read.
+    """
+    calls = {"n": 0}
+
+    def handler(request):
+        url = str(request.url)
+        if "/guilds/" in url and "/channels" not in url:
+            return httpx.Response(200, json={"name": "TestGuild"})
+        if "/channels/100" in url and "/messages" not in url:
+            calls["n"] += 1
+            # Throttle every describe attempt, so the probe exhausts its retries.
+            return httpx.Response(429, headers={"retry-after": "0"}, json={})
+        return paging_handler(list(LOGGED))(request)
+
+    install_topup_client(monkeypatch, handler)
+    log = write_log(tmp_path, LOGGED)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["prog", str(log)])
+
+    run_topup()
+
+    state_file = tmp_path / ".data" / "channel_access.json"
+    if state_file.exists():
+        state = json.loads(state_file.read_text())
+        assert state["channels"] == {}, "a 429 must never widen the backoff schedule"
+
+
+# --- threads that have gone quiet -----------------------------------------------------
+
+
+def thread_guild(logged, threads, denied=()):
+    """A fake guild whose active-thread listing returns `threads`, plus a URL log.
+
+    Returns (handler, asked) where `asked` collects every URL requested, so a test can
+    assert that a deferred thread cost no requests at all rather than merely fewer.
+    """
+    asked = []
+    pager = paging_handler(logged, denied=denied)
+
+    def handler(request):
+        url = str(request.url)
+        asked.append(url)
+        if url.split("?")[0].endswith("/threads/active"):
+            return httpx.Response(200, json={"threads": threads})
+        if "/guilds/" in url and "/channels" not in url:
+            return httpx.Response(200, json={"name": "TestGuild"})
+        return pager(request)
+
+    return handler, asked
+
+
+def touching(asked, channel_id):
+    """The per-target requests naming `channel_id`: its describe and its message walk.
+
+    Thread *listings* are deliberately excluded. Discovery enumerates threads whatever
+    the schedule says - that cost is unchanged by this feature and is not what a
+    deferral is claimed to save. What a deferral saves is exactly these two.
+    """
+    return [u for u in asked if f"/channels/{channel_id}" in u and "/threads/" not in u]
+
+
+def test_a_dormant_thread_costs_no_requests_at_all(monkeypatch, tmp_path):
+    """The headline. A quiet thread must cost neither a describe nor a fetch.
+
+    Skipping only one of the two would leave the run making a request per thread, which
+    on a guild with thousands of them is the whole problem this feature exists to solve.
+    """
+    logged = LOGGED + [message(7000, channel_id="900")]
+    handler, asked = thread_guild(logged, [thread_object("900", last_message_id=7000)])
+    install_topup_client(monkeypatch, handler)
+    log = write_log(tmp_path, logged)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["prog", str(log)])
+
+    assert run_topup() == 0
+    assert touching(asked, "900"), "the first run has to look at it to learn anything"
+
+    asked.clear()
+    assert run_topup() == 0
+    assert touching(asked, "900") == [], "a deferred thread must cost nothing whatsoever"
+
+
+def test_an_ordinary_channel_is_never_deferred_by_dormancy(monkeypatch, tmp_path):
+    """Channels keep today's behaviour exactly; only threads go on a slower cadence."""
+    handler, asked = thread_guild(list(LOGGED), [])
+    install_topup_client(monkeypatch, handler)
+    log = write_log(tmp_path, LOGGED)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["prog", str(log)])
+
+    assert run_topup() == 0
+    asked.clear()
+    assert run_topup() == 0
+
+    assert touching(asked, "100"), "channel 100 is ancient but must still be checked"
+
+
+def test_an_active_thread_is_checked_on_every_run(monkeypatch, tmp_path):
+    """A thread posted in recently is in the every-run tier, schedule or no schedule."""
+    recent = snowflake_at(2)
+    logged = LOGGED + [message(recent, channel_id="900")]
+    handler, asked = thread_guild(logged, [thread_object("900", last_message_id=recent)])
+    install_topup_client(monkeypatch, handler)
+    log = write_log(tmp_path, logged)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["prog", str(log)])
+
+    assert run_topup() == 0
+    asked.clear()
+    assert run_topup() == 0
+
+    assert touching(asked, "900"), "two days quiet is not dormant"
+
+
+def test_a_revived_thread_is_checked_despite_its_tier(monkeypatch, tmp_path):
+    """The free signal: the listing says there is something past our cursor."""
+    logged = LOGGED + [message(7000, channel_id="900")]
+    # The listing reports a newer message than the log holds, so the thread has woken up.
+    handler, asked = thread_guild(logged, [thread_object("900", last_message_id=9999)])
+    install_topup_client(monkeypatch, handler)
+    log = write_log(tmp_path, logged)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["prog", str(log)])
+
+    assert run_topup() == 0
+    asked.clear()
+    assert run_topup() == 0
+
+    assert touching(asked, "900"), "revival outranks the schedule"
+
+
+def test_an_unknown_last_message_id_leaves_the_tier_in_charge(monkeypatch, tmp_path):
+    """Absent means "no idea". The schedule still governs, so one quirk cannot disable it."""
+    logged = LOGGED + [message(7000, channel_id="900")]
+    handler, asked = thread_guild(logged, [thread_object("900")])  # no last_message_id
+    install_topup_client(monkeypatch, handler)
+    log = write_log(tmp_path, logged)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["prog", str(log)])
+
+    assert run_topup() == 0
+    asked.clear()
+    assert run_topup() == 0
+
+    assert touching(asked, "900") == []
+
+
+def test_a_deferred_thread_never_loses_a_message(monkeypatch, tmp_path):
+    """The invariant. Deferral delays retrieval; it cannot lose anything.
+
+    The cursor is never advanced by a skip, so whenever the thread is next checked it
+    still fetches everything posted since the log - however long it waited.
+    """
+    logged = LOGGED + [message(7000, channel_id="900")]
+    live = list(logged)
+    threads = [thread_object("900", last_message_id=7000)]
+    asked = []
+    state = {"pager": paging_handler(live)}
+
+    def handler(request):
+        url = str(request.url)
+        asked.append(url)
+        if url.split("?")[0].endswith("/threads/active"):
+            return httpx.Response(200, json={"threads": threads})
+        if "/guilds/" in url and "/channels" not in url:
+            return httpx.Response(200, json={"name": "TestGuild"})
+        return state["pager"](request)
+
+    install_topup_client(monkeypatch, handler)
+    log = write_log(tmp_path, logged, name="log.jsonl")
+    monkeypatch.chdir(tmp_path)
+
+    monkeypatch.setattr("sys.argv", ["prog", str(log), "--append"])
+    assert run_topup() == 0
+
+    # It goes quiet, gets deferred, and only then does someone post in it.
+    asked.clear()
+    assert run_topup() == 0
+    assert touching(asked, "900") == [], "deferred, as expected"
+
+    live.append(message(7001, channel_id="900"))
+    state["pager"] = paging_handler(live)
+    monkeypatch.setattr("sys.argv", ["prog", str(log), "--append", "--recheck-threads"])
+    assert run_topup() == 0
+
+    ids = [int(json.loads(line)["id"]) for line in log.read_text().splitlines()]
+    assert 7001 in ids, "the message waited, it was never lost"
+
+
+def test_a_deferred_thread_does_not_reset_its_own_timer(monkeypatch, tmp_path):
+    """Refreshing last_checked on a skip would livelock the thread into never coming due."""
+    logged = LOGGED + [message(7000, channel_id="900")]
+    handler, _ = thread_guild(logged, [thread_object("900", last_message_id=7000)])
+    install_topup_client(monkeypatch, handler)
+    log = write_log(tmp_path, logged)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["prog", str(log)])
+
+    assert run_topup() == 0
+    state_file = tmp_path / ".data" / "thread_dormancy.json"
+    after_first = state_file.read_text()
+
+    assert run_topup() == 0
+
+    assert state_file.read_text() == after_first, "a skip must not count as a check"
+
+
+def test_a_truncated_thread_is_not_recorded_as_checked(monkeypatch, tmp_path):
+    """A rate limit is not a clean bill of health, and deferring on one loses messages."""
+    logged = LOGGED + [message(7000, channel_id="900")]
+    live = logged + [message(i, channel_id="900") for i in range(7001, 7300)]
+    pager = paging_handler(live, die_after_pages=1)
+
+    def handler(request):
+        url = str(request.url)
+        if url.split("?")[0].endswith("/threads/active"):
+            return httpx.Response(200, json={"threads": [thread_object("900")]})
+        if "/guilds/" in url and "/channels" not in url:
+            return httpx.Response(200, json={"name": "TestGuild"})
+        return pager(request)
+
+    install_topup_client(monkeypatch, handler)
+    log = write_log(tmp_path, logged)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["prog", str(log)])
+
+    assert run_topup() == 1, "a truncated run still exits non-zero"
+
+    state_file = tmp_path / ".data" / "thread_dormancy.json"
+    recorded = json.loads(state_file.read_text())["threads"] if state_file.exists() else {}
+    assert "900" not in recorded
+
+
+def test_a_thread_that_refused_access_is_not_recorded_as_checked(monkeypatch, tmp_path):
+    """That is the access backoff's business; an entry here would linger forever."""
+    logged = LOGGED + [message(7000, channel_id="900")]
+    handler, _ = thread_guild(logged, [thread_object("900")], denied={"900"})
+    install_topup_client(monkeypatch, handler)
+    log = write_log(tmp_path, logged)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["prog", str(log)])
+
+    assert run_topup() == 0
+
+    state_file = tmp_path / ".data" / "thread_dormancy.json"
+    recorded = json.loads(state_file.read_text())["threads"] if state_file.exists() else {}
+    assert "900" not in recorded
+
+
+def test_a_thread_that_cannot_be_classified_is_checked(monkeypatch, tmp_path):
+    """A failed discovery must degrade to today's behaviour, not to skipping everything."""
+    logged = LOGGED + [message(7000, channel_id="900")]
+    pager = paging_handler(logged)
+
+    def handler(request):
+        url = str(request.url)
+        if "/guilds/" in url and url.split("?")[0].endswith("/channels"):
+            return httpx.Response(500)  # discovery cannot enumerate anything
+        if url.split("?")[0].endswith("/threads/active"):
+            return httpx.Response(500)
+        if "/guilds/" in url:
+            return httpx.Response(200, json={"name": "TestGuild"})
+        return pager(request)
+
+    asked = []
+
+    def logging_handler(request):
+        asked.append(str(request.url))
+        return handler(request)
+
+    install_topup_client(monkeypatch, logging_handler)
+    log = write_log(tmp_path, logged)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["prog", str(log)])
+
+    run_topup()
+    asked.clear()
+    run_topup()
+
+    assert touching(asked, "900"), "unclassifiable means check it, never skip it"
+
+
+@pytest.mark.parametrize("flag", ["--recheck-threads", "--recheck-all"])
+def test_the_recheck_flags_ignore_the_dormancy_schedule(monkeypatch, tmp_path, flag):
+    logged = LOGGED + [message(7000, channel_id="900")]
+    handler, asked = thread_guild(logged, [thread_object("900", last_message_id=7000)])
+    install_topup_client(monkeypatch, handler)
+    log = write_log(tmp_path, logged)
+    monkeypatch.chdir(tmp_path)
+
+    monkeypatch.setattr("sys.argv", ["prog", str(log)])
+    assert run_topup() == 0
+
+    asked.clear()
+    monkeypatch.setattr("sys.argv", ["prog", str(log), flag])
+    assert run_topup() == 0
+
+    assert touching(asked, "900"), f"{flag} must ask regardless of the schedule"
+
+
+def test_deleting_the_schedule_costs_one_slow_run_not_a_failed_one(monkeypatch, tmp_path):
+    """The sidecar is an optimisation; losing it must never be an error."""
+    logged = LOGGED + [message(7000, channel_id="900")]
+    handler, asked = thread_guild(logged, [thread_object("900", last_message_id=7000)])
+    install_topup_client(monkeypatch, handler)
+    log = write_log(tmp_path, logged)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["prog", str(log)])
+
+    assert run_topup() == 0
+    (tmp_path / ".data" / "thread_dormancy.json").unlink()
+
+    asked.clear()
+    assert run_topup() == 0
+    assert touching(asked, "900"), "forgetting means re-checking, not failing"
+
+
+def test_plan_defers_a_dormant_thread_and_says_when_it_is_due(mock_api):
+    """Unit level: the thread leaves the plan and arrives in deferred with a reason."""
+    mock_api(paging_handler(list(LOGGED)))
+    schedule = dormancy.ThreadSchedule("unused.json")
+    schedule.record_check("900")
+
+    plan, _, deferred = topup.plan_targets(
+        {"900": (1099, False)}, schedule=schedule, threads={"900": 1099}
+    )
+
+    assert plan == []
+    assert [(d.channel_id, d.reason) for d in deferred] == [("900", "dormant")]
+    assert deferred[0].wait_seconds > 0
+
+
+def test_dormant_threads_are_reported_not_hidden():
+    """A thread that silently stops being read is the failure mode here."""
+    text = "\n".join(
+        topup.build_summary(
+            [], 0, "out.jsonl", deferred=[topup.Deferral("900", 3 * 86400, "dormant")]
+        )
+    )
+
+    assert "1 thread(s) not checked" in text
+    assert "next check in 3d" in text
+    assert "--recheck-threads" in text
+
+
+def test_access_and_dormancy_deferrals_are_reported_separately():
+    """Two very different pieces of news; merging their counts would hide both."""
+    text = "\n".join(
+        topup.build_summary(
+            [],
+            0,
+            "out.jsonl",
+            deferred=[
+                topup.Deferral("100", 7200),
+                topup.Deferral("900", 3 * 86400, "dormant"),
+            ],
+        )
+    )
+
+    assert "1 channel(s) not asked about" in text
+    assert "1 thread(s) not checked" in text
+
+
+def test_a_summary_tolerates_an_unknown_next_check():
+    """wait_remaining answers None for an untracked id; that must not take the run down."""
+    text = "\n".join(
+        topup.build_summary([], 0, "out.jsonl", deferred=[topup.Deferral("100", None)])
+    )
+    assert "1 channel(s) not asked about" in text
+
+
+def test_deferred_channels_are_reported_not_hidden():
+    """A channel that silently stops being read is the failure mode here."""
+    text = "\n".join(
+        topup.build_summary([], 0, "out.jsonl", deferred=[topup.Deferral("100", 7200)])
+    )
+
+    assert "1 channel(s) not asked about" in text
+    assert "next check in 2h" in text
+    assert "--recheck-all" in text

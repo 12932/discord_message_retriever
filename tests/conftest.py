@@ -4,13 +4,22 @@ Every test runs against an httpx MockTransport rather than the network, so the s
 needs no Discord token and never touches a real guild.
 """
 
+import concurrent.futures
+import hashlib
+import io
+import json
+import pathlib
 import queue
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 import pytest
+from loguru import logger
+from PIL import Image
 
-from discord_message_retriever import retriever
+from discord_message_retriever import attachments, retriever
 
 
 @pytest.fixture(autouse=True)
@@ -40,6 +49,104 @@ def mock_api(monkeypatch):
     return install
 
 
+@pytest.fixture
+def captured_logs():
+    """Collect loguru output as a list of messages.
+
+    pytest's caplog only sees the standard logging module, and loguru does not route
+    through it - asserting against caplog here passes no matter what was logged.
+    """
+    messages = []
+    sink_id = logger.add(messages.append, format="{message}", level="DEBUG")
+    yield messages
+    logger.remove(sink_id)
+
+
+@pytest.fixture
+def stub_download(monkeypatch):
+    """Replace the CDN fetch with a canned per-URL response."""
+    calls = []
+
+    def install(payloads):
+        def fake_download(url, max_bytes):
+            calls.append(url)
+            payload = payloads[url]
+            if isinstance(payload, Exception):
+                raise payload
+            if len(payload) > max_bytes:
+                return None
+            return payload
+
+        monkeypatch.setattr(attachments, "_download", fake_download)
+        return calls
+
+    install.calls = calls
+    return install
+
+
+@pytest.fixture
+def threaded_pool(monkeypatch):
+    """Run the attachment phase on threads so monkeypatched stubs reach the workers."""
+    monkeypatch.setattr(concurrent.futures, "ProcessPoolExecutor", ThreadPoolExecutor)
+
+
+def digest_for(payload):
+    """The store key for `payload`, computed the way the code computes it."""
+    return hashlib.sha256(payload).hexdigest()
+
+
+def blob_for(payload, outdir, ext=".avif"):
+    """Where bytes identical to `payload` must end up in the blob store.
+
+    Content addressing means a test can no longer name its own expected output: the name
+    is a function of the bytes, so an assertion has to derive it the same way.
+    """
+    digest = digest_for(payload)
+    return pathlib.Path(outdir) / attachments.BLOB_DIR / digest[:2] / f"{digest}{ext}"
+
+
+def spool_for(payload, outdir):
+    """Where bytes identical to `payload` wait for compression."""
+    return pathlib.Path(attachments.spool_dir(str(outdir))) / digest_for(payload)
+
+
+def refs_in(outdir):
+    """Index records for `outdir`, in file order, as dicts."""
+    path = pathlib.Path(attachments.index_path(str(outdir)))
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
+def make_image_bytes(mode="RGB", size=(64, 48), fmt="PNG"):
+    """A small synthetic image, as encoded bytes."""
+    colour = {"RGB": (200, 40, 40), "RGBA": (200, 40, 40, 128), "L": 128}[mode]
+    buffer = io.BytesIO()
+    Image.new(mode, size, colour).save(buffer, format=fmt)
+    return buffer.getvalue()
+
+
+def snowflake_at(days_ago, now=None):
+    """A message id whose encoded creation time is `days_ago` days in the past.
+
+    Worth knowing before writing any test that touches the dormancy schedule: the small
+    ids `message()` builds (1000, 1129...) shift right to zero, so they all decode to the
+    Discord epoch, 2015-01-01. Every stock fixture is therefore over a decade "old" and
+    lands in the slowest re-check tier. That is convenient for testing deferral and fatal
+    for testing an active thread - use this to build a cursor that is genuinely recent.
+    """
+    when = (now or time.time()) - days_ago * 86400
+    return int((int(when * 1000) - retriever.DISCORD_EPOCH) << 22)
+
+
+def thread_object(thread_id, parent_id="100", last_message_id=None, thread_type=11):
+    """A thread shaped like Discord's, as the /threads/* listings return them."""
+    thread = {"id": str(thread_id), "parent_id": parent_id, "type": thread_type}
+    if last_message_id is not None:
+        thread["last_message_id"] = str(last_message_id)
+    return thread
+
+
 def message(message_id, channel_id="100", content="hello", username="alice"):
     """A minimal message shaped like Discord's, for building fixtures."""
     return {
@@ -67,14 +174,39 @@ def paging_handler(live, die_after_pages=None, denied=()):
                 channel_id = url.split("channel_id=")[1].split("&")[0]
             else:
                 channel_id = url.split("/channels/")[1].split("/")[0]
-            return httpx.Response(200, json={"total_results": len(by_channel.get(channel_id, []))})
+            # min_id bounds the search, which is how a top-up sizes its progress bar.
+            # Honouring it here keeps the fake honest about what the real one counts.
+            min_id = 0
+            if "min_id=" in url:
+                min_id = int(url.split("min_id=")[1].split("&")[0])
+            matching = [m for m in by_channel.get(channel_id, []) if int(m["id"]) > min_id]
+            return httpx.Response(200, json={"total_results": len(matching)})
+
+        # No threads by default; tests that need them answer these endpoints themselves.
+        if url.split("?")[0].endswith("/threads/active"):
+            return httpx.Response(200, json={"threads": []})
+        if "/threads/archived/" in url:
+            return httpx.Response(200, json={"threads": [], "has_more": False})
+
+        # The guild's channel listing: every channel this fake holds messages for.
+        if "/guilds/" in url and url.split("?")[0].endswith("/channels"):
+            listing = [{"id": cid, "type": 0} for cid in sorted(by_channel)]
+            return httpx.Response(200, json=listing)
 
         if "/channels/" not in url:
             return httpx.Response(200, json={"name": "TestGuild"})
 
         channel_id = url.split("/channels/")[1].split("/")[0].split("?")[0]
         if "/messages" not in url:
-            return httpx.Response(200, json={"name": f"chan-{channel_id}", "guild_id": "1"})
+            # The honest fake: last_message_id is what real Discord reports, the
+            # channel's true newest id, as a string just like the real API sends it.
+            # Channels this fake holds nothing for omit the field, like a channel that
+            # never held a message.
+            channel = {"name": f"chan-{channel_id}", "guild_id": "1"}
+            msgs = by_channel.get(channel_id)
+            if msgs:
+                channel["last_message_id"] = str(max(int(m["id"]) for m in msgs))
+            return httpx.Response(200, json=channel)
         if channel_id in denied:
             return httpx.Response(403)
 

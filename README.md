@@ -16,6 +16,13 @@ This is a [uv](https://docs.astral.sh/uv/) project.
 uv sync
 ```
 
+`ffmpeg` is an optional extra, needed only for video thumbnails when downloading
+attachments. Everything else works without it.
+
+```sh
+brew install ffmpeg
+```
+
 The Discord token is read from the `DISCORD_TOKEN` environment variable — it is not
 stored in the source.
 
@@ -26,11 +33,13 @@ export DISCORD_TOKEN='your-token-here'
 # Usage
 
 ```sh
-uv run discord-message-retriever <id> <json|txt> <guild|channel|dm> [--after TIME]
+uv run discord-message-retriever <id> <json|txt> <guild|channel|dm> \
+  [--after TIME] [--output-dir DIR] [--download-attachments]
 ```
 
 `--after` accepts either an absolute date (`2023-01-01`) or a relative human phrase
-(`2 months ago`).
+(`2 months ago`). `--download-attachments` is covered in its own section below, along
+with the flags that tune it.
 
 Examples:
 
@@ -42,10 +51,260 @@ uv run discord-message-retriever 600000000000000010 txt channel
 uv run discord-message-retriever 60000000000000009 json guild --after '2 months ago'
 ```
 
-Output files are written to the current working directory as
-`discord_log_<id>_<name>_<timestamp>.<jsonl|txt>`. When a whole guild is retrieved in
-text format, the per-channel lines are merged and sorted into a single
-`discordLog_<id>_<name>_<timestamp>.txt`.
+Logs are written to `logs/` as `discord_log_<id>_<name>_<timestamp>.<jsonl|txt>`. When a
+whole guild is retrieved in text format, the per-channel lines are merged and sorted into
+a single `discordLog_<id>_<name>_<timestamp>.txt` alongside it.
+
+Threads are included. A guild run lists every active thread plus each channel's public
+archived threads and fetches them like channels — which is also what makes forum and
+media channel content reachable, since forum posts *are* threads. A channel run picks up
+that channel's threads the same way. Private archived threads are the one gap: listing
+them needs per-channel membership queries, so they are not covered. If a thread listing
+fails mid-run the messages still arrive, but the run reports itself INCOMPLETE and exits
+non-zero rather than posing as a full archive.
+
+`--output-dir` puts them somewhere else; `--output-dir ''` writes to the working directory
+as older versions did. The directory is created on the first line actually written, so a
+run that retrieves nothing leaves no empty directory behind.
+
+Every run ends by logging the absolute path and size of what it produced, so there is no
+guessing which of several dated files was the one just written:
+
+```
+Log written (3.5 KiB): /home/you/archive/logs/discord_log_100_general_2026-07-28_07_58_26.jsonl
+```
+
+That report is printed even when the run exits non-zero — a truncated or interrupted run
+still wrote a file, and that is exactly when you need to know where it went.
+
+# Attachments
+
+`--download-attachments` also saves what was posted, compressed hard enough to be worth
+keeping:
+
+```sh
+uv run discord-message-retriever 600000000000000010 json channel --download-attachments
+```
+
+Images are transcoded to AVIF at quality 40 / effort 8, videos are reduced to their first
+frame as AVIF, and anything else (audio, archives) is saved byte-for-byte. On a sample of
+real attachments that works out at roughly **26x smaller** for the visual ones.
+
+Storage is content-addressed and deduplicated. A file lands at
+`attachments/blobs/ab/abcd….avif`, named by the SHA256 of the bytes that were *downloaded* —
+so the same image posted by five people is stored and encoded once, not five times. See
+[Deduplication](#deduplication) for what that buys and what it costs.
+
+The store is shared by every run, across guilds and channels alike, and a re-run finds what
+earlier runs already fetched and skips it without spending a URL.
+
+**This cannot be done after the fact.** Discord's CDN links are signed and expire about a
+day after they are issued, so attachments have to be pulled during the run that fetched
+the messages. There is no back-fill tool, and there cannot be a useful one — but
+`discord-log-topup` takes the same flags, since it is also a live fetch.
+
+Downloading is urgent; compressing is not. The moment the bytes are on local disk the
+clock stops, and the design follows that asymmetry in two decoupled stages:
+
+1. **Download, in the background while messages are fetched.** A small thread pool spends
+   the signed URLs as pages arrive, so the gap between receiving a link and using it is
+   seconds rather than the length of the run — on an archive-scale walk that takes days,
+   links collected at the start would be dead long before a fetch-at-the-end reached
+   them. Raw image bytes land in a spool directory, `attachments_to_be_compressed/`,
+   beside the final one. Videos are never downloaded: ffmpeg reads the URL directly and
+   stops once it has the first frame, so a 300 MB upload costs a few MB of transfer; the
+   frame is spooled as PNG. Anything that is neither image nor video needs no compression
+   and goes straight to `attachments/`.
+
+2. **Compress, whenever convenient.** After the walk (or later — see below) a process
+   pool sweeps the spool with one worker per core and encodes each file to AVIF in the
+   final directory, deleting the spool copy once its fate is settled. Nothing in this
+   stage touches the network, so it can be interrupted at any point and resumed with
+   zero loss.
+
+A spool entry is named by its content digest and nothing else, so two copies of one image
+collapse onto a single entry before either is encoded.
+
+| Flag | Default | |
+|---|---|---|
+| `--attachment-quality` | 40 | AVIF quality, 0-100 |
+| `--attachment-effort` | 8 | 0-10, matching the squoosh.app slider |
+| `--attachment-workers` | one per core | parallel compression workers |
+| `--attachment-max-bytes` | 50 MB | skip larger downloads; videos are exempt |
+| `--attachment-dir` | `attachments` | store them somewhere else |
+| `--defer-compression` | off | download only; compress later at leisure |
+
+## Deduplication
+
+Identical attachments are stored and encoded once. The key is the SHA256 of the
+**downloaded** bytes, not of the AVIF they become, which matters twice: an encoder upgrade
+cannot churn a single key, and "have we already compressed this?" is answerable *before* a
+core is spent on it.
+
+What this does and does not save:
+
+- **Saves the encode.** The expensive part, and the point of the exercise. At effort 8 a
+  full-resolution photo is seconds of CPU.
+- **Saves the storage.** One blob, however many messages reference it.
+- **Does not save the transfer.** Discord's CDN returns no `etag`, `content-md5` or
+  `digest` on any request shape, so a duplicate cannot be recognised until it has arrived.
+  Its URL is spent either way.
+
+On a sample of 1,825 real attachments, 74 were byte-identical duplicates — 1.55% of the
+bytes. So this is not primarily a disk-space feature; cross-server archives should do
+better than one guild, and the saved encoding is the larger prize.
+
+Because a blob's name says what it contains and not who posted it, an append-only index
+beside the store records the mapping:
+
+```
+attachments/blobs/3f/3f8a91c4….avif      # the bytes, once
+attachments.index.jsonl                  # attachment id -> digest, one line per reference
+```
+
+The index is the only sidecar in the project that is a source of truth rather than an
+optimisation, and it is handled accordingly. Entries are appended **after** the bytes are
+committed, never before: a crash in between therefore leaves a blob nobody claims — bytes
+intact, attribution lost — rather than a record claiming success for a blob that is not
+there, which resume would trust forever. The exposure is bounded by the in-flight download
+limit rather than by the length of the run.
+
+It is authoritative for attribution but only *advisory* for resume, so a lost line costs a
+re-download and a re-hash rather than an attachment. That is what makes it safe to delete.
+
+```sh
+uv run discord-attachment-verify          # do the index and the store agree?
+uv run discord-attachment-verify --list   # and name every disagreement
+```
+
+`verify` exits 1 when it finds an orphan blob or a dangling entry, so it can be run from
+cron.
+
+### Upgrading an existing attachment directory
+
+Attachments stored before this change are named `<message_id>_<attachment_id>.<ext>`. They
+stay exactly where they are — moving a large archive to rename it would be a long, risky
+no-op — but they need index entries, or a later run will fetch and store them a second time
+under their content hash:
+
+```sh
+uv run discord-attachment-reindex
+```
+
+Run once, idempotent, and it moves nothing. Note those files are already *encoded* AVIF, so
+their hashes could never match a freshly downloaded original: they are outside the dedup
+domain by construction, and the tool deliberately does not hash them.
+
+### One caveat, for videos
+
+A video is never downloaded — only its first frame, extracted by ffmpeg — so the hashed
+bytes are that frame's PNG. libpng output is not guaranteed identical across builds, so
+video keys are only stable for as long as the ffmpeg build is. Images are unaffected. A
+re-posted video costs a frame extraction regardless, since its key is unknowable without
+one.
+
+## Compression is interruptible and resumable
+
+The spool holds original bytes that are already safe on local disk, so compression has no
+deadline at all. Ctrl-C in the middle of it loses nothing; pick it up whenever with:
+
+```sh
+uv run discord-attachment-compress
+```
+
+Re-run it until it reports an empty spool — it always converges, because a spool entry is
+deleted only after its bytes exist under a final name. `--defer-compression` makes the
+deferral deliberate: archive server after server back to back, spending every link while
+it is fresh, then run one big encode overnight. The trade is disk: spooled originals run
+several times larger than their eventual AVIFs, so do not defer indefinitely.
+
+A run cut short is resumed by simply running it again: anything already fetched —
+finished, kept-as-original, or still spooled — is left alone, so only what is missing
+gets pulled. Writes are atomic — staged as `.part` and renamed only when complete — so
+even a hard kill or power cut cannot leave a half-written file that a resume would
+mistake for a finished one. Download failures are recorded in `attachments.failed.jsonl`
+beside the directory as they happen and make the run exit 1 — but retry soon, before the
+links expire.
+
+Because downloads run alongside the walk, a Ctrl-C finds most of them already done. The
+unresolved tail — jobs still in flight or never started, signed URLs included — is saved
+to `attachments.rescue.jsonl` instead of being dropped. Fetch them with:
+
+```sh
+uv run discord-attachment-rescue attachments.rescue.jsonl
+```
+
+Run it within about a day, while the links are still valid; it needs no Discord token,
+skips anything already stored, and also accepts `attachments.failed.jsonl` as input to
+retry recorded failures directly. This matters most for `discord-log-topup --append`:
+the appended log's cursor has already moved past the fetched messages, so no later
+top-up would ever see those URLs again.
+
+## Conversion fails safe
+
+Compression is best-effort and never a condition of keeping the file. If a spooled image
+will not convert — a corrupt upload, a format neither Pillow nor ffmpeg can read — the
+original bytes are stored unchanged instead, under a suffix sniffed from the bytes
+themselves (`.bin` when nothing can identify them, which is the honest answer), and the run
+reports `kept-original` with the reason:
+
+```
+Kept 3f8a91c4… uncompressed; would not convert (UnidentifiedImageError: ...)
+```
+
+The link those bytes came from is long dead by compression time, so discarding them would
+lose the attachment permanently. That is a much worse outcome than one file not being
+compressed. A kept original counts as done: it does not fail the run, and a later run
+will not retry a conversion that is never going to work. This covers video frames too —
+the extracted PNG is already spooled, so a frame the encoder dislikes is kept as PNG.
+
+The one case that does *not* fail safe is a video whose first frame cannot be read at
+all. ffmpeg reads it over the network, so when that fails there are no bytes in hand —
+keeping the original would mean downloading the whole video, which is the thing this is
+designed to avoid. Those are reported as `failed`.
+
+ffmpeg is optional and only needed for video thumbnails; without it on `PATH` videos are
+skipped with a warning rather than failing the run. EXIF is not carried into the output,
+so GPS coordinates on phone uploads are dropped.
+
+## TODO: what to do with oddball attachments
+
+Anything that is neither image nor video — audio, zip archives, binary blobs, unrecognised
+extensions — is currently stored verbatim, uncompressed. **This is not a settled decision.**
+
+The whole point of this feature is that attachments cost a fraction of what they did, and
+verbatim files are the one thing that does not shrink at all. In a sample 19,835 message
+log they were a small minority (9 attachments, 23.6 MB, mostly mp3) so it has not mattered
+yet, but a chat that trades files rather than pictures would look very different.
+
+Options if it becomes a problem, none of them chosen:
+
+- transcode audio to Opus, which would be the same trade as AVIF for images
+- keep the metadata and drop the bytes, so the log records what existed without storing it
+- an allowlist of types worth keeping verbatim, everything else skipped
+- leave it exactly as it is, and rely on `--attachment-max-bytes` to bound the damage
+
+The classification lives in `classify()` in `src/discord_message_retriever/attachments.py`
+and returns `"image"`, `"video"` or `"other"`; only the `"other"` branch is in question.
+
+## TODO: retire the txt output format
+
+JSONL carries strictly more information, and a text rendering can always be extracted
+from a JSONL log after the fact — the reverse is impossible. The txt path is also the
+weakest part of the code: a multi-channel txt run buffers every formatted line in memory
+and only writes the merged file at the very end, skipping the write entirely on Ctrl-C,
+so an interrupted guild-wide txt run discards everything it retrieved. JSONL streams to
+disk as it arrives and has none of these problems. The plan is to remove txt output and
+replace it with a small extraction tool that renders text from an existing JSONL log.
+
+## TODO: native zstd(3) for the jsonl logs
+
+Read and write the message logs as zstd-compressed JSONL (`.jsonl.zst`) instead of leaving
+compression to a manual 7-Zip pass afterwards. Level 3 shrinks a real log 21.8× at
+3+ GB/s, every reader already goes through `logfile.iter_log`, and appending frames keeps
+`topup --append` working. Investigated and judged very feasible — the findings, the
+verified crash-recovery story, and the concerns live in
+[ZSTD_FEASIBILITY_INVESTIGATION.md](ZSTD_FEASIBILITY_INVESTIGATION.md).
 
 # Incremental top-ups
 
@@ -54,20 +313,172 @@ text format, the per-channel lines are merged and sorted into a single
 ```sh
 uv run discord-log-topup logs/discord_log_....jsonl
 uv run discord-log-topup logs/....jsonl --append               # grow the log in place
-uv run discord-log-topup logs/....jsonl --discover-new-channels
+uv run discord-log-topup logs/....jsonl --download-attachments # and their attachments
 ```
+
+It takes the same `--download-attachments` flags as the retriever, into the same flat
+`attachments/` directory. A top-up is a live fetch, so the CDN links it receives are
+freshly signed — the expiry that rules out back-filling an old log does not apply.
 
 The log is its own state file. Each channel's newest recorded message id becomes the
 cursor for that channel, so there is no sidecar checkpoint that can drift out of sync
 with what is actually on disk, and re-running is a no-op when nothing is new.
 
-By default it writes a new dated `discord_topup_*.jsonl` and leaves your log untouched;
-`--append` grows the original instead. `--discover-new-channels` also picks up channels
-created since the log was taken, reading them from the beginning — otherwise only
-channels already present in the log are topped up.
+Idle channels are not searched. The planning probe already fetches each channel's
+object, and its `last_message_id` says whether anything has been posted past the log's
+cursor; when nothing has, the search-count request - the most aggressively rate-limited
+call in the run - is skipped and the channel's estimate is simply zero. The verdict
+gates nothing: the channel is still fetched, and the fetch is the ground truth, so a
+stale `last_message_id` costs one empty request rather than any messages. On a mostly
+quiet guild this removes the bulk of the search traffic that used to push whole runs
+into 429 territory. `--recheck-all` forces the search everywhere.
 
-Exits 1 if any channel was left incomplete, so re-running until it exits 0 is safe and
-converges. JSONL only: the text format does not retain message ids to resume from.
+By default it writes a new dated `logs/discord_topup_*.jsonl` and leaves your log untouched;
+`--append` grows the original instead.
+
+Discovery is automatic: every run also looks for channels and threads the log has never
+seen and reads them from their creation. That covers channels and threads created since
+the log was taken, and — because "new" means "not in the log" — channels you could not
+read back then and have since regained access to. Note that the first top-up after
+upgrading will fetch every pre-existing thread the log never covered, which can make
+that one run large.
+
+Exits 1 if any channel was left incomplete or discovery could not be completed, so
+re-running until it exits 0 is safe and converges. JSONL only: the text format does not
+retain message ids to resume from.
+
+## Channels you have lost access to
+
+A guild that hides or archives a batch of channels used to make every subsequent top-up
+slow. Those channels stay in the log forever, so they stayed in the target list forever,
+and every run paid for them again.
+
+The cost was in `plan_targets()`, which asks two questions per channel —
+`try_describe_channel` and `get_message_count` — before a single message is fetched. On an
+83-channel log that is 166 requests up front, and `get_message_count` hits
+`/guilds/{id}/messages/search`, one of the most aggressively rate-limited endpoints
+Discord has.
+
+The retry policy is what turned that into *ages*. A hidden channel answering `403` is
+cheap on its own: `ACCESS_DENIED_STATUS` raises immediately with no retry. The damage is
+that the extra request volume pushes the **whole run** into `429` territory, and a 429 is
+retried `MAX_ATTEMPTS = 5` times with `retry_delay()` honouring Discord's `retry-after` up
+to `MAX_SERVER_DELAY = 15 * 60`. That is up to 75 minutes of `time.sleep` for a single
+request, on a serial walk, for a channel that will never return anything.
+
+So a channel that refuses us is now written down and not asked about again until its next
+check falls due, on a schedule that widens the longer it keeps refusing:
+
+| consecutive refusals | next check after |
+|---|---|
+| 1 | 1 hour |
+| 2 | 3 hours |
+| 3 | 24 hours |
+| 4 | 1 week |
+| 5+ | 1 month (cap) |
+
+This applies in all three places a hidden channel used to cost requests: the planning
+probe, the guild lookup that discovery starts from (channels still answering are tried
+first), and the per-channel archived-thread listing.
+
+State lives in `.data/channel_access.json`, one flat file keyed by channel id — snowflakes
+are globally unique, so there is nothing to namespace by, the same argument the flat
+`attachments/` directory rests on. `--data-dir` moves it. The file is an optimisation and
+never a source of truth: deleting it, or corrupting it, costs one slow run and nothing
+else, and every read path treats damage as "start fresh".
+
+Two rules keep this from being a data-loss bug wearing a performance fix's clothing:
+
+- **Only outright refusals count.** A `429` is Discord throttling us, not evidence access
+  is gone. Backing off on one would silently stop reading a channel you can still read, so
+  rate limits and transport errors are explicitly excluded — that is what
+  `try_describe_channel` exists to distinguish, since the ordinary `describe_channel` path
+  flattens every failure into `None`.
+- **Success forgets the channel outright** rather than decrementing it, so regaining
+  access costs one slow run rather than five.
+
+Skips are reported, never silent: the summary says how many channels were not asked about
+and when the next check falls due. `--recheck-all` ignores the schedule entirely (and the
+idle-channel check above), which is what to run the moment permissions come back rather
+than waiting a month for the schedule to come round.
+
+```
+  1,204 new message(s) across 12 channel(s)
+  31 channel(s) not asked about (no access recently); next check in 6d
+    override the schedule with --recheck-all
+```
+
+A deferred channel does not fail the run. Exiting 1 for a channel you have permanently
+lost would mean the top-up never exits 0 again, which breaks both cron use and the
+"re-run until it exits 0" contract above — losing access is a fact about the guild, not an
+error in the run.
+
+Note this is one of only two pieces of sidecar state in the project, against the grain of
+"the log is its own state file". It earns the exception: a channel absent from the log is
+indistinguishable from one that was never seen, so *when we last failed to read it*
+genuinely cannot be derived from the log. The other is the thread schedule below, which
+earns it the same way.
+
+## Threads that have gone quiet
+
+A large guild accumulates threads without limit — a forum post from two years ago *is* a
+thread, and once it is in the log it is in the target list forever. Each one costs two
+requests on every run: the planning probe, then the message walk. Five thousand dead
+threads is roughly ten thousand requests per top-up, and the damage is the same as the
+one above: the volume pushes the whole serial run into 429 territory.
+
+So a thread nobody has posted in for a long time is checked on a slower cadence:
+
+| newest logged message | checked at most |
+|---|---|
+| over a year old | every 30 days |
+| over 14 days old | every 7 days |
+| anything newer | every run |
+
+Four things make this safe to trust:
+
+- **Threads only.** Ordinary channels are described and fetched on every run exactly as
+  before. Nothing about channel behaviour changes.
+- **The tier costs nothing to work out.** A thread's cursor in the log is a snowflake, and
+  every Discord id carries its own creation time — so *how long that thread has been
+  quiet* is already sitting in the log, no request and no bookkeeping required.
+- **New messages jump the queue.** Discovery already lists every thread in the guild on
+  every run, and those listings carry `last_message_id`, so a thread with anything past
+  the log's cursor is checked immediately whatever its tier. A thread that receives a
+  message is also unarchived by Discord and turns up in the guild-wide active listing,
+  which is one request for the whole guild.
+- **A skip never advances a cursor.** Deferral delays retrieval; it cannot lose a message.
+  The worst case is that a thread nobody has posted in for a year is read up to 30 days
+  late, and the next check still fetches everything since the log.
+
+State lives in `.data/thread_dormancy.json`, beside the access backoff and moved by the
+same `--data-dir`. Deleting or corrupting it costs one slow run and nothing else. It is a
+*second* file rather than a field on `channel_access.json` because the two mean opposite
+things: an archived thread is not refusing us, it answers perfectly with nothing, and a
+successful read must **write** an entry here where it **deletes** one there. Only
+`last_checked` is stored, never a computed due time — a thread that keeps ageing has to
+slide from the weekly tier to the monthly one *without being checked first*, and a stored
+due time could only widen at the moment of a check, which is the moment this exists to
+avoid spending.
+
+Skips are reported, never silent:
+
+```
+  4,812 thread(s) not checked (nothing new for a long time); next check in 3d
+    override the schedule with --recheck-threads
+```
+
+`--recheck-threads` ignores the schedule; `--recheck-all` ignores it along with everything
+else. A deferred thread does not fail the run or change its exit code, for the same reason
+a deferred channel does not.
+
+One honest limitation: private archived threads use a different, membership-based endpoint
+and are not listed at all, so they cannot be identified as threads and are checked on every
+run exactly as before. A guild whose junk threads are mostly private will see less benefit.
+
+Note that discovery's own cost is unchanged — listing archived threads still takes about
+one request per hundred threads per parent channel, every run. This removes the two
+requests *per thread*, which is the part that scales with the junk.
 
 # Finding deleted messages
 
@@ -94,7 +505,13 @@ uncompressed JSONL; a compressed file is rejected with a clear message.
 uv run ruff check .
 uv run ruff format .
 uv run pytest
+uv run pytest -m benchmark -s   # AVIF encode timings, opt-in
 ```
 
 The test suite runs entirely against a mocked Discord (`httpx.MockTransport`), so it
 needs no token and never touches a real guild.
+
+The benchmark is excluded from the default run because it is slow and machine-dependent.
+It encodes `IMG_2668.jpg` (2160x2880, iPhone 15 Pro) at the shipped settings and reports
+the time and compression ratio; on an M1 Max that is about 3.5s for 7.2x. It skips if the
+image is not present.

@@ -1,8 +1,27 @@
 # Retrieved message logs (large; never commit)
 logs/
+
+# Deleter manifests: they record the content of deleted messages (sensitive; never commit)
+deleted_*.jsonl
+
+# discord-log-diff --output reports: they quote real message text and author ids (sensitive)
+*-report.txt
+
+# macOS Finder droppings
+.DS_Store
+
+# Access backoff and thread re-check schedule for top-ups (machine-local; safe to delete)
+.data/
 discord_log_*
 discordLog_*
 discord_topup_*
+
+# Downloaded attachments, their compression spool, and recovery files (large; never commit)
+attachments/
+attachments_to_be_compressed/
+*.rescue.jsonl
+*.failed.jsonl
+*.index.jsonl
 
 # Python
 __pycache__/
@@ -19,3 +38,6 @@ dist/
 
 # Secrets
 .env
+
+# Attachment test image (2 MB, used only by the opt-in benchmark)
+IMG_2668.jpg

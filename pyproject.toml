@@ -1,6 +1,6 @@
 [project]
 name = "discord-message-retriever"
-version = "0.1.0"
+version = "0.2.0"
 description = "Retrieve (download) messages from a Discord guild, channel, or DM as text or JSONL."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -10,12 +10,18 @@ dependencies = [
     "emoji>=2.15.0",
     "httpx>=0.28.1",
     "loguru>=0.7.3",
+    "pillow>=11.3",
 ]
 
 [project.scripts]
 discord-message-retriever = "discord_message_retriever.retriever:main"
 discord-log-diff = "discord_message_retriever.differ:main"
 discord-log-topup = "discord_message_retriever.topup:main"
+discord-message-deleter = "discord_message_retriever.deleter:main"
+discord-attachment-rescue = "discord_message_retriever.attachments:main"
+discord-attachment-compress = "discord_message_retriever.attachments:compress_main"
+discord-attachment-reindex = "discord_message_retriever.attachments:reindex_main"
+discord-attachment-verify = "discord_message_retriever.attachments:verify_main"
 
 [build-system]
 requires = ["uv_build>=0.11,<0.12"]
@@ -29,7 +35,10 @@ dev = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-q"
+# Encode timings are slow and machine-dependent, so they stay out of the default run.
+# Measure them with: uv run pytest -m benchmark -s
+addopts = "-q -m 'not benchmark'"
+markers = ["benchmark: slow, opt-in AVIF encode timings"]
 
 [tool.ruff]
 line-length = 100
