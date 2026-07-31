@@ -161,8 +161,10 @@ def plan_targets(
     """Resolve each channel's name and estimate how much is new, before fetching starts.
 
     Returns (plan, estimated_total, deferred) where plan is a list of
-    (channel_id, after_id, is_new, name) in the order they will be read, and deferred is
-    a list of Deferral for the targets this run did not ask about at all.
+    (channel_id, after_id, note, name) in the order they will be read, and deferred is
+    a list of Deferral for the targets this run did not ask about at all. `note` is the
+    summary flag from absence_note, or None for a target the log already covers; it is
+    carried through untouched and never steers what gets fetched.
 
     The estimate comes from the search endpoint bounded by the cursor the log already
     gives us, so it costs one extra request per channel and turns an unbounded progress
@@ -253,7 +255,7 @@ def plan_targets(
     logger.info(f"Checking {len(targets)} channel(s) for anything posted since the log")
 
     with alive_bar(total=len(targets), title="Checking") as bar:
-        for channel_id, (after_id, is_new) in targets.items():
+        for channel_id, (after_id, note) in targets.items():
             description, status = retriever.try_describe_channel(channel_id)
             if status == "no-access":
                 # An outright refusal, and the only thing that widens the schedule. A
@@ -298,7 +300,7 @@ def plan_targets(
                 unavailable.append(name)
             else:
                 estimated_total += count
-            plan.append((channel_id, after_id, is_new, name))
+            plan.append((channel_id, after_id, note, name))
             bar()
 
     if idle_skipped:
@@ -416,6 +418,30 @@ def soonest_wait(deferrals):
     return min(known) if known else 0
 
 
+def absence_note(channel_id, log_high_water, thread_ids):
+    """Why a target absent from the log is absent, as a flag for the summary.
+
+    "Absent from the log" and "created since the log was taken" are different facts, and
+    only the second is news. A thread nobody ever posted in is absent from every log
+    forever, so it is rediscovered on every re-check, and calling that a new channel was
+    wrong twice over: an empty thread from 2022 is neither new nor a channel. It also
+    buried the real thing - a channel that genuinely appeared since the log carries the
+    same flag as one that has simply always been empty.
+
+    Both halves of the comparison are free. Every Discord id is a snowflake encoding its
+    own creation time, so comparing the target's id against the newest message id in the
+    log compares their timestamps directly, and scan_log already has that high-water mark
+    in hand. `thread_ids` is whatever discovery could positively identify as a thread,
+    which is the same membership the dormancy schedule keys on.
+    """
+    noun = "THREAD" if channel_id in thread_ids else "CHANNEL"
+    if int(channel_id) > log_high_water:
+        return f"NEW {noun}"
+    # Older than the log's newest message, yet nothing from it was ever recorded. Says
+    # why the target is in the list without claiming it is news.
+    return "no messages logged"
+
+
 def build_summary(results, total_new, output_path, deferred=(), appending=False):
     """Human-readable wrap-up, ordered by how much each channel gained.
 
@@ -432,10 +458,10 @@ def build_summary(results, total_new, output_path, deferred=(), appending=False)
     label_width = max((len(label) for label, _ in rows), default=0)
     count_width = max((len(f"{row[2]:,}") for _, row in rows), default=0)
 
-    for label, (_, _, count, status, is_new) in rows:
+    for label, (_, _, count, status, note) in rows:
         flags = []
-        if is_new:
-            flags.append("NEW CHANNEL")
+        if note:
+            flags.append(note)
         if status == "truncated":
             flags.append("INCOMPLETE - run again")
         if status == "no-access":
@@ -529,15 +555,23 @@ def main():
     total_logged, latest = scan_log(args.logfile)
     logger.info(f"Log holds {total_logged:,} messages across {len(latest)} channel(s)")
 
-    # channel id -> (cursor to resume from, is this channel new to the log)
-    targets = {cid: (after_id, False) for cid, after_id in latest.items()}
+    # channel id -> (cursor to resume from, summary flag for a target the log misses)
+    targets = {cid: (after_id, None) for cid, after_id in latest.items()}
+
+    # The newest message anywhere in the log, which dates the log itself. Every id is a
+    # snowflake, so this is all absence_note needs to tell a target that appeared since
+    # from one that predates the log and has simply never had anything recorded.
+    log_high_water = max(latest.values(), default=0)
 
     discovery = discover_new_channels(list(latest), backoff)
     guild_id, discovery_failures = discovery.guild_id, discovery.failures
     for channel_id in discovery.new_ids:
         # A channel or thread the log never saw is read from its own creation, which
         # the id itself encodes.
-        targets[channel_id] = (int(channel_id) - 1, True)
+        targets[channel_id] = (
+            int(channel_id) - 1,
+            absence_note(channel_id, log_high_water, discovery.threads),
+        )
     if discovery.new_ids:
         logger.info(f"Found {len(discovery.new_ids)} channel(s)/thread(s) not present in the log")
     for failure in discovery_failures:
@@ -585,9 +619,9 @@ def main():
             alive_bar(total=estimated_total or None, title="Messages") as bar,
             pipeline.report_to(bar) if pipeline else contextlib.nullcontext(),
         ):
-            for channel_id, after_id, is_new, name in plan:
+            for channel_id, after_id, note, name in plan:
                 count, status = topup_channel(channel_id, after_id, bar, pipeline=pipeline)
-                results.append((name, channel_id, count, status, is_new))
+                results.append((name, channel_id, count, status, note))
                 total_new += count
                 # A channel can pass the planning probe and still refuse the messages
                 # themselves, so the fetch is the other place the schedule learns. Only

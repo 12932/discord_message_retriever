@@ -1,5 +1,6 @@
 """Top-ups: fetch what is new, never re-fetch what is already logged."""
 
+import datetime
 import json
 import threading
 
@@ -145,10 +146,10 @@ def test_plan_estimates_only_what_is_new(mock_api):
     live = LOGGED + [message(i) for i in range(1100, 1130)]
     mock_api(paging_handler(live))
 
-    plan, estimated, _ = topup.plan_targets({"100": (1099, False)})
+    plan, estimated, _ = topup.plan_targets({"100": (1099, None)})
 
     assert estimated == 30, "should count what is past the cursor, not all 130"
-    assert [(cid, after, is_new) for cid, after, is_new, _ in plan] == [("100", 1099, False)]
+    assert [(cid, after, note) for cid, after, note, _ in plan] == [("100", 1099, None)]
 
 
 def test_plan_estimate_tracks_the_cursor(mock_api):
@@ -816,10 +817,10 @@ def test_interrupt_during_planning_still_saves_and_summarises(monkeypatch, tmp_p
 
 def test_summary_flags_incomplete_and_new_channels():
     results = [
-        ("general", "100", 30, "ok", False),
-        ("newchan", "555", 12, "ok", True),
-        ("broken", "200", 4, "truncated", False),
-        ("secret", "300", 0, "no-access", False),
+        ("general", "100", 30, "ok", None),
+        ("newchan", "555", 12, "ok", "NEW CHANNEL"),
+        ("broken", "200", 4, "truncated", None),
+        ("secret", "300", 0, "no-access", None),
     ]
     text = "\n".join(topup.build_summary(results, 46, "discord_topup_x.jsonl"))
 
@@ -827,6 +828,59 @@ def test_summary_flags_incomplete_and_new_channels():
     assert "INCOMPLETE - run again" in text
     assert "no access" in text
     assert "46 new message(s)" in text
+
+
+# --- what "absent from the log" actually means ----------------------------------------
+#
+# The log is its own state file, and a channel with no messages leaves no trace in it.
+# That made "absent from the log" indistinguishable from "new", so an empty thread from
+# 2022 was announced as a NEW CHANNEL on every re-check.
+
+
+def _snowflake(when):
+    """A Discord id created at `when`, for readable dates in the tests below."""
+    return str((int(when.timestamp() * 1000) - retriever.DISCORD_EPOCH) << 22)
+
+
+LOG_TAKEN = datetime.datetime(2026, 7, 28, tzinfo=datetime.UTC)
+HIGH_WATER = int(_snowflake(LOG_TAKEN))
+
+
+def test_thread_older_than_the_log_is_not_called_new():
+    """The reported bug: an empty 2022 thread announced as a NEW CHANNEL every month."""
+    old_thread = _snowflake(datetime.datetime(2022, 9, 16, tzinfo=datetime.UTC))
+
+    note = topup.absence_note(old_thread, HIGH_WATER, {old_thread: None})
+
+    assert note == "no messages logged"
+    assert "NEW" not in note
+
+
+def test_channel_older_than_the_log_is_not_called_new():
+    old_channel = _snowflake(datetime.datetime(2023, 11, 17, tzinfo=datetime.UTC))
+
+    assert topup.absence_note(old_channel, HIGH_WATER, {}) == "no messages logged"
+
+
+def test_thread_created_since_the_log_is_news_and_named_a_thread():
+    fresh = _snowflake(datetime.datetime(2026, 7, 30, tzinfo=datetime.UTC))
+
+    assert topup.absence_note(fresh, HIGH_WATER, {fresh: None}) == "NEW THREAD"
+
+
+def test_channel_created_since_the_log_is_news():
+    fresh = _snowflake(datetime.datetime(2026, 7, 30, tzinfo=datetime.UTC))
+
+    assert topup.absence_note(fresh, HIGH_WATER, {}) == "NEW CHANNEL"
+
+
+def test_summary_reports_an_old_empty_thread_without_claiming_it_is_new():
+    results = [("old-thread-b", "1175220042149933000", 0, "ok", "no messages logged")]
+
+    text = "\n".join(topup.build_summary(results, 0, "log.jsonl", appending=True))
+
+    assert "no messages logged" in text
+    assert "NEW CHANNEL" not in text
 
 
 def test_summary_in_append_mode_does_not_claim_no_file_was_written():
