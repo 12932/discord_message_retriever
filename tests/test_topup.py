@@ -288,9 +288,7 @@ def test_a_stale_idle_verdict_cannot_lose_messages(mock_api):
         url = str(request.url)
         if "/channels/" in url and "/messages" not in url:
             # A stale channel object: it claims nothing past the cursor.
-            return httpx.Response(
-                200, json={"name": "stale", "guild_id": "1", "last_message_id": "1099"}
-            )
+            return httpx.Response(200, json={"name": "stale", "guild_id": "1", "last_message_id": "1099"})
         return paging_handler(live)(request)
 
     handler, searched = searching_handler(describe_lies)
@@ -318,9 +316,7 @@ def test_idle_skip_is_reported_not_silent(mock_api, captured_logs):
     topup.plan_targets({"100": (1099, False)})
 
     assert any("had nothing new since the log" in line for line in captured_logs)
-    assert not any("No estimate" in line for line in captured_logs), (
-        "an idle channel is a real answer, not a restricted search"
-    )
+    assert not any("No estimate" in line for line in captured_logs), "an idle channel is a real answer, not a restricted search"
 
 
 def test_missing_last_message_id_falls_back_to_searching(mock_api, captured_logs):
@@ -340,9 +336,7 @@ def test_missing_last_message_id_falls_back_to_searching(mock_api, captured_logs
     assert len(searched) == 1, "without the hint the search is the only source of a count"
     assert estimated == 0
     assert len(plan) == 1
-    assert not any("No estimate" in line for line in captured_logs), (
-        "search answered 0, which is a real answer and needs no apology"
-    )
+    assert not any("No estimate" in line for line in captured_logs), "search answered 0, which is a real answer and needs no apology"
 
 
 def test_an_idle_dm_skips_the_search_too(mock_api):
@@ -486,9 +480,7 @@ def run_topup():
     return 0
 
 
-def test_topup_fetches_attachments_for_the_new_messages(
-    monkeypatch, tmp_path, stub_download, threaded_pool
-):
+def test_topup_fetches_attachments_for_the_new_messages(monkeypatch, tmp_path, stub_download, threaded_pool):
     """A top-up is a live fetch, so its URLs are freshly signed - same as the retriever."""
     newest = message(1100)
     newest["attachments"] = [
@@ -547,11 +539,7 @@ def test_end_to_end_writes_only_the_new_messages(topup_api, monkeypatch, tmp_pat
 
     assert run_topup() == 0
 
-    produced = [
-        p
-        for p in (tmp_path / retriever.DEFAULT_LOG_DIR).iterdir()
-        if p.name.startswith("discord_topup_")
-    ]
+    produced = [p for p in (tmp_path / retriever.DEFAULT_LOG_DIR).iterdir() if p.name.startswith("discord_topup_")]
     assert len(produced) == 1
     new_ids = [int(json.loads(line)["id"]) for line in produced[0].read_text().splitlines()]
     assert new_ids == list(range(1100, 1130))
@@ -672,11 +660,7 @@ def test_new_channels_are_topped_up_by_default(monkeypatch, tmp_path):
     monkeypatch.setattr("sys.argv", ["prog", str(log)])
 
     assert run_topup() == 0
-    produced = [
-        p
-        for p in (tmp_path / retriever.DEFAULT_LOG_DIR).iterdir()
-        if p.name.startswith("discord_topup_")
-    ]
+    produced = [p for p in (tmp_path / retriever.DEFAULT_LOG_DIR).iterdir() if p.name.startswith("discord_topup_")]
     ids = sorted(int(json.loads(line)["id"]) for line in produced[0].read_text().splitlines())
     assert ids == list(range(5000, 5003)), "the new channel's history arrives unprompted"
 
@@ -700,11 +684,7 @@ def test_new_threads_are_discovered_and_fetched(monkeypatch, tmp_path):
     monkeypatch.setattr("sys.argv", ["prog", str(log)])
 
     assert run_topup() == 0
-    produced = [
-        p
-        for p in (tmp_path / retriever.DEFAULT_LOG_DIR).iterdir()
-        if p.name.startswith("discord_topup_")
-    ]
+    produced = [p for p in (tmp_path / retriever.DEFAULT_LOG_DIR).iterdir() if p.name.startswith("discord_topup_")]
     ids = sorted(int(json.loads(line)["id"]) for line in produced[0].read_text().splitlines())
     assert ids == list(range(7000, 7002))
 
@@ -910,9 +890,7 @@ def test_hidden_channels_are_not_asked_about_twice(monkeypatch, tmp_path):
         url = str(request.url)
         if "/guilds/" in url and "/channels" not in url:
             return httpx.Response(200, json={"name": "TestGuild"})
-        channel = (
-            url.split("/channels/")[1].split("/")[0].split("?")[0] if "/channels/" in url else ""
-        )
+        channel = url.split("/channels/")[1].split("/")[0].split("?")[0] if "/channels/" in url else ""
         if channel in hidden:
             asked.append(url)
             return httpx.Response(403)
@@ -1318,9 +1296,7 @@ def test_plan_defers_a_dormant_thread_and_says_when_it_is_due(mock_api):
     schedule = dormancy.ThreadSchedule("unused.json")
     schedule.record_check("900")
 
-    plan, _, deferred = topup.plan_targets(
-        {"900": (1099, False)}, schedule=schedule, threads={"900": 1099}
-    )
+    plan, _, deferred = topup.plan_targets({"900": (1099, False)}, schedule=schedule, threads={"900": 1099})
 
     assert plan == []
     assert [(d.channel_id, d.reason) for d in deferred] == [("900", "dormant")]
@@ -1329,11 +1305,7 @@ def test_plan_defers_a_dormant_thread_and_says_when_it_is_due(mock_api):
 
 def test_dormant_threads_are_reported_not_hidden():
     """A thread that silently stops being read is the failure mode here."""
-    text = "\n".join(
-        topup.build_summary(
-            [], 0, "out.jsonl", deferred=[topup.Deferral("900", 3 * 86400, "dormant")]
-        )
-    )
+    text = "\n".join(topup.build_summary([], 0, "out.jsonl", deferred=[topup.Deferral("900", 3 * 86400, "dormant")]))
 
     assert "1 thread(s) not checked" in text
     assert "next check in 3d" in text
@@ -1360,17 +1332,13 @@ def test_access_and_dormancy_deferrals_are_reported_separately():
 
 def test_a_summary_tolerates_an_unknown_next_check():
     """wait_remaining answers None for an untracked id; that must not take the run down."""
-    text = "\n".join(
-        topup.build_summary([], 0, "out.jsonl", deferred=[topup.Deferral("100", None)])
-    )
+    text = "\n".join(topup.build_summary([], 0, "out.jsonl", deferred=[topup.Deferral("100", None)]))
     assert "1 channel(s) not asked about" in text
 
 
 def test_deferred_channels_are_reported_not_hidden():
     """A channel that silently stops being read is the failure mode here."""
-    text = "\n".join(
-        topup.build_summary([], 0, "out.jsonl", deferred=[topup.Deferral("100", 7200)])
-    )
+    text = "\n".join(topup.build_summary([], 0, "out.jsonl", deferred=[topup.Deferral("100", 7200)]))
 
     assert "1 channel(s) not asked about" in text
     assert "next check in 2h" in text

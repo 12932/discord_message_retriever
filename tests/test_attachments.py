@@ -32,9 +32,7 @@ from .conftest import blob_for, digest_for, make_image_bytes, paging_handler, re
 
 # Any large photo will do. BENCHMARK_IMAGE points it somewhere else; the repo-root default
 # is only a convenience, is gitignored, and the benchmark skips when it is not there.
-BENCHMARK_IMAGE = os.environ.get("BENCHMARK_IMAGE") or os.path.join(
-    os.path.dirname(os.path.dirname(__file__)), "IMG_2668.jpg"
-)
+BENCHMARK_IMAGE = os.environ.get("BENCHMARK_IMAGE") or os.path.join(os.path.dirname(os.path.dirname(__file__)), "IMG_2668.jpg")
 
 
 def make_animated_gif_bytes(frames=3, size=(32, 32)):
@@ -116,17 +114,12 @@ def test_distinct_content_gets_distinct_blobs(tmp_path, settings, stub_download,
     """The real 9-attachment case: nine different images must not collapse into one blob."""
     message = {
         "id": "555",
-        "attachments": [
-            {"id": str(900 + n), "url": f"https://cdn/{n}", "filename": f"p{n}.png", "size": 10}
-            for n in range(9)
-        ],
+        "attachments": [{"id": str(900 + n), "url": f"https://cdn/{n}", "filename": f"p{n}.png", "size": 10} for n in range(9)],
     }
     jobs = attachments.collect_jobs(message)
     assert len(jobs) == 9
     # Nine distinct images, so nine distinct digests.
-    stub_download(
-        {single["url"]: make_image_bytes(size=(8, 8 + n)) for n, single in enumerate(jobs)}
-    )
+    stub_download({single["url"]: make_image_bytes(size=(8, 8 + n)) for n, single in enumerate(jobs)})
 
     outdir = str(tmp_path / "att")
     counts = attachments.run_attachment_phase(jobs, outdir, settings)
@@ -174,9 +167,7 @@ def test_verbatim_extension_falls_back_to_bin(filename):
     assert attachments.verbatim_extension(filename) == ".bin"
 
 
-def test_the_same_image_from_two_guilds_becomes_one_blob(
-    tmp_path, settings, stub_download, threaded_pool
-):
+def test_the_same_image_from_two_guilds_becomes_one_blob(tmp_path, settings, stub_download, threaded_pool):
     """The headline property: identical bytes are stored once, no matter who posted them.
 
     This inverts what the id-keyed layout guaranteed. Two attachments from two guilds used
@@ -200,9 +191,7 @@ def test_the_same_image_from_two_guilds_becomes_one_blob(
     assert len({r["sha256"] for r in refs}) == 1
 
 
-def test_different_content_under_one_filename_stays_two_blobs(
-    tmp_path, settings, stub_download, threaded_pool
-):
+def test_different_content_under_one_filename_stays_two_blobs(tmp_path, settings, stub_download, threaded_pool):
     """The companion to the above: dedup must key on the bytes, never on the name."""
     guild_a = {"id": "1", "attachments": [{"id": "10", "url": "https://c/a", "filename": "x.png"}]}
     guild_b = {"id": "2", "attachments": [{"id": "20", "url": "https://c/b", "filename": "x.png"}]}
@@ -280,9 +269,7 @@ def test_the_record_is_not_the_job_dict(tmp_path, settings, stub_download):
     before = dict(single)
     stub_download({single["url"]: payload})
 
-    returned, _, _, record = attachments.download_attachment(
-        single, str(tmp_path / "att"), settings
-    )
+    returned, _, _, record = attachments.download_attachment(single, str(tmp_path / "att"), settings)
 
     assert returned == before, "the job dict must be untouched"
     assert "sha256" not in returned
@@ -566,9 +553,7 @@ def test_successful_writes_leave_no_part_files(tmp_path, settings, stub_download
     status, _ = fetch_and_settle(single, outdir, settings)
 
     assert status == attachments.STATUS_OK
-    assert [p.name for p in (outdir / attachments.BLOB_DIR).rglob("*") if p.is_file()] == [
-        blob_for(payload, outdir).name
-    ]
+    assert [p.name for p in (outdir / attachments.BLOB_DIR).rglob("*") if p.is_file()] == [blob_for(payload, outdir).name]
     assert list((tmp_path / "att_to_be_compressed").iterdir()) == []
 
 
@@ -772,9 +757,7 @@ def test_a_kept_original_does_not_fail_the_run(tmp_path, stub_download, threaded
     stub_download({single["url"]: b"not an image"})
     outdir = str(tmp_path / "out")
 
-    counts = attachments.run_attachment_phase(
-        [single], outdir, attachments.AttachmentSettings(speed=10, have_ffmpeg=False)
-    )
+    counts = attachments.run_attachment_phase([single], outdir, attachments.AttachmentSettings(speed=10, have_ffmpeg=False))
 
     assert counts[attachments.STATUS_ORIGINAL] == 1
     assert counts[attachments.STATUS_FAILED] == 0
@@ -835,14 +818,7 @@ def test_load_jobs_skips_junk_and_duplicates(tmp_path):
         "kind": "other",
     }
     path = tmp_path / "rescue.jsonl"
-    path.write_text(
-        json.dumps(good)
-        + "\nnot json\n"
-        + json.dumps({"url": "https://cdn/orphan"})
-        + "\n"
-        + json.dumps(good)
-        + "\n"
-    )
+    path.write_text(json.dumps(good) + "\nnot json\n" + json.dumps({"url": "https://cdn/orphan"}) + "\n" + json.dumps(good) + "\n")
     assert attachments.load_jobs(str(path)) == [good]
 
 
@@ -966,9 +942,7 @@ def run_main(monkeypatch, argv):
     return 0
 
 
-def test_retriever_end_to_end_writes_log_and_attachments(
-    tmp_path, monkeypatch, mock_api, stub_download, threaded_pool
-):
+def test_retriever_end_to_end_writes_log_and_attachments(tmp_path, monkeypatch, mock_api, stub_download, threaded_pool):
     from tests.conftest import message, paging_handler
 
     with_attachment = message(1002, channel_id="100")
@@ -1073,9 +1047,7 @@ def test_downloads_start_while_messages_are_still_arriving(tmp_path, monkeypatch
     assert first_download.is_set()
 
 
-def test_defer_compression_leaves_the_spool_for_later(
-    tmp_path, monkeypatch, mock_api, stub_download, threaded_pool
-):
+def test_defer_compression_leaves_the_spool_for_later(tmp_path, monkeypatch, mock_api, stub_download, threaded_pool):
     """--defer-compression downloads now (the deadline) and encodes never (no deadline)."""
     from tests.conftest import message, paging_handler
 
@@ -1119,9 +1091,7 @@ def test_defer_compression_leaves_the_spool_for_later(
     assert not spool.exists()
 
 
-def test_a_second_run_resumes_into_the_same_flat_directory(
-    tmp_path, monkeypatch, mock_api, stub_download, threaded_pool
-):
+def test_a_second_run_resumes_into_the_same_flat_directory(tmp_path, monkeypatch, mock_api, stub_download, threaded_pool):
     """A per-run directory would make this impossible; a flat shared one makes it free."""
     from tests.conftest import message, paging_handler
 
@@ -1166,9 +1136,7 @@ def test_retriever_without_the_flag_collects_nothing(tmp_path, monkeypatch, mock
     from tests.conftest import message, paging_handler
 
     with_attachment = message(1002, channel_id="100")
-    with_attachment["attachments"] = [
-        {"id": "77", "url": "https://cdn/x", "filename": "pic.png", "size": 1}
-    ]
+    with_attachment["attachments"] = [{"id": "77", "url": "https://cdn/x", "filename": "pic.png", "size": 1}]
     client = mock_api(paging_handler([with_attachment]))
     monkeypatch.setattr(retriever, "build_client", lambda token: client)
     monkeypatch.setenv("DISCORD_TOKEN", "x")
@@ -1179,9 +1147,7 @@ def test_retriever_without_the_flag_collects_nothing(tmp_path, monkeypatch, mock
     assert not (tmp_path / "attachments_to_be_compressed").exists()
 
 
-def test_failed_attachment_makes_the_run_exit_nonzero(
-    tmp_path, monkeypatch, mock_api, stub_download, threaded_pool
-):
+def test_failed_attachment_makes_the_run_exit_nonzero(tmp_path, monkeypatch, mock_api, stub_download, threaded_pool):
     """Re-running is the recovery, so the exit code has to say something went wrong."""
     from tests.conftest import message, paging_handler
 
@@ -1276,9 +1242,7 @@ def test_two_threads_with_the_same_payload_do_not_collide(tmp_path, settings, st
     outdir = str(tmp_path / "att")
 
     with ThreadPoolExecutor(max_workers=8) as pool:
-        results = list(
-            pool.map(lambda s: attachments.download_attachment(s, outdir, settings), jobs)
-        )
+        results = list(pool.map(lambda s: attachments.download_attachment(s, outdir, settings), jobs))
 
     statuses = Counter(status for _, status, _, _ in results)
     assert statuses[attachments.STATUS_FAILED] == 0, "a duplicate is not a failure"
@@ -1375,9 +1339,7 @@ def test_a_clean_run_writes_no_index(tmp_path, settings):
     assert not os.path.exists(attachments.index_path(str(tmp_path / "att")))
 
 
-def test_a_duplicate_does_not_fail_the_run(
-    tmp_path, monkeypatch, mock_api, stub_download, threaded_pool
-):
+def test_a_duplicate_does_not_fail_the_run(tmp_path, monkeypatch, mock_api, stub_download, threaded_pool):
     """A duplicate is a success. It must not reach the failure tally or the exit code."""
     from tests.conftest import message, paging_handler
 
@@ -1506,9 +1468,7 @@ def test_verify_finds_a_dangling_entry(tmp_path):
     """An index that outlived its store, or a line torn mid-append."""
     outdir = str(tmp_path / "att")
     index = attachments.AttachmentIndex(attachments.index_path(outdir))
-    index.append(
-        {"message_id": "1", "attachment_id": "111", "sha256": "a" * 64, "source_ext": ".png"}
-    )
+    index.append({"message_id": "1", "attachment_id": "111", "sha256": "a" * 64, "source_ext": ".png"})
     index.close()
 
     counts, orphans, dangling = attachments.verify_store(outdir)

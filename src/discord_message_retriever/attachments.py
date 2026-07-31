@@ -271,11 +271,7 @@ def spooled_files(outdir):
         names = sorted(os.listdir(directory))
     except FileNotFoundError:
         return []
-    return [
-        os.path.join(directory, name)
-        for name in names
-        if not name.endswith(".part") and not name.startswith(".")
-    ]
+    return [os.path.join(directory, name) for name in names if not name.endswith(".part") and not name.startswith(".")]
 
 
 # --- content addressing ---------------------------------------------------------------
@@ -418,7 +414,7 @@ class AttachmentIndex:
                     continue
                 try:
                     attachment_id = int(json.loads(line)["attachment_id"])
-                except (json.JSONDecodeError, KeyError, TypeError, ValueError):
+                except json.JSONDecodeError, KeyError, TypeError, ValueError:
                     skipped += 1
                     continue
                 keys.append(attachment_id)
@@ -431,7 +427,7 @@ class AttachmentIndex:
     def __contains__(self, attachment_id):
         try:
             key = int(attachment_id)
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             return False
         if key in self._added:
             return True
@@ -894,13 +890,8 @@ class DownloadPool:
     def _ensure_pool(self):
         if self._pool is None:
             os.makedirs(self._outdir, exist_ok=True)
-            self._pool = ThreadPoolExecutor(
-                max_workers=self._workers, thread_name_prefix="attachment-dl"
-            )
-            logger.info(
-                f"Downloading attachments into {self._outdir} "
-                f"using {self._workers} download thread(s)"
-            )
+            self._pool = ThreadPoolExecutor(max_workers=self._workers, thread_name_prefix="attachment-dl")
+            logger.info(f"Downloading attachments into {self._outdir} using {self._workers} download thread(s)")
 
     def _on_done(self, job, future):
         """Runs on a pool thread. Bookkeeping only - no logging, no bar, no file I/O."""
@@ -948,9 +939,7 @@ class DownloadPool:
         if self._bar is not None:
             if self._bar_advance:
                 self._bar()
-            self._bar.text = (
-                f"att: {sum(self.counts.values()):,} fetched, {len(self._pending)} in flight"
-            )
+            self._bar.text = f"att: {sum(self.counts.values()):,} fetched, {len(self._pending)} in flight"
 
     def _record_failure(self, job, detail):
         """Append one failure, flushed immediately - a multi-day run must not buffer these."""
@@ -1075,9 +1064,7 @@ class DownloadPool:
         if self._index is not None:
             self._index.close()
         if self._failure_count:
-            logger.error(
-                f"{self._failure_count} attachment(s) failed; details in {self.failures_path()}"
-            )
+            logger.error(f"{self._failure_count} attachment(s) failed; details in {self.failures_path()}")
 
 
 # --- stage two: compress at leisure ---------------------------------------------------
@@ -1182,9 +1169,7 @@ def run_compress_phase(outdir, settings):
     workers = settings.workers or (os.cpu_count() or 4)
     workers = max(1, min(workers, len(files)))
     os.makedirs(outdir, exist_ok=True)
-    logger.info(
-        f"Compressing {len(files)} spooled attachment(s) into {outdir} using {workers} worker(s)"
-    )
+    logger.info(f"Compressing {len(files)} spooled attachment(s) into {outdir} using {workers} worker(s)")
 
     tasks = [(path, outdir, settings) for path in files]
     pool = ProcessPoolExecutor(max_workers=workers, initializer=_init_worker)
@@ -1195,9 +1180,7 @@ def run_compress_phase(outdir, settings):
                 if status == STATUS_ORIGINAL:
                     # Kept, not lost - but worth saying out loud, since it is the one
                     # case where an attachment does not get compressed.
-                    logger.info(
-                        f"Kept {os.path.basename(path)} uncompressed; would not convert ({detail})"
-                    )
+                    logger.info(f"Kept {os.path.basename(path)} uncompressed; would not convert ({detail})")
                 elif status == STATUS_FAILED:
                     logger.warning(f"Could not compress {path}: {detail}")
                 bar()
@@ -1331,8 +1314,7 @@ def reindex_legacy(outdir):
 
     skipped = len(files) - added
     logger.info(
-        f"Recorded {added:,} pre-existing attachment(s) in {index_path(outdir)}"
-        + (f"; {skipped:,} already known" if skipped else "")
+        f"Recorded {added:,} pre-existing attachment(s) in {index_path(outdir)}" + (f"; {skipped:,} already known" if skipped else "")
     )
     return added
 
@@ -1544,10 +1526,7 @@ def compress_main():
 
     logger.info(f"Compression: {summarise(counts)}")
     if counts[STATUS_FAILED]:
-        logger.error(
-            f"{counts[STATUS_FAILED]} file(s) would not compress and stay spooled; "
-            "re-run to retry them"
-        )
+        logger.error(f"{counts[STATUS_FAILED]} file(s) would not compress and stay spooled; re-run to retry them")
         sys.exit(1)
 
 
@@ -1609,10 +1588,7 @@ def verify_main():
         for path in orphans:
             logger.warning(f"Orphan blob (no index entry): {path}")
         for record in dangling:
-            logger.warning(
-                f"Dangling entry (blob missing): attachment {record.get('attachment_id')} "
-                f"of message {record.get('message_id')}"
-            )
+            logger.warning(f"Dangling entry (blob missing): attachment {record.get('attachment_id')} of message {record.get('message_id')}")
 
     if not orphans and not dangling:
         logger.info("Index and store agree")
@@ -1658,10 +1634,7 @@ def add_tuning_arguments(parser):
         "--attachment-effort",
         type=int,
         default=10 - DEFAULT_SPEED,
-        help=(
-            f"AVIF encoder effort, 0-10, matching the squoosh.app slider "
-            f"(default: {10 - DEFAULT_SPEED})"
-        ),
+        help=(f"AVIF encoder effort, 0-10, matching the squoosh.app slider (default: {10 - DEFAULT_SPEED})"),
     )
 
 

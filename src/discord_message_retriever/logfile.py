@@ -61,8 +61,7 @@ def iter_log(path):
     compression = detect_compression(path)
     if compression:
         logger.error(
-            f"{path} looks like a {compression} archive, not plain JSONL. "
-            "Decompress it first and point at the extracted .jsonl file."
+            f"{path} looks like a {compression} archive, not plain JSONL. Decompress it first and point at the extracted .jsonl file."
         )
         sys.exit(1)
 
@@ -84,7 +83,7 @@ def iter_log(path):
                 continue
             try:
                 int(message["id"])
-            except (KeyError, TypeError, ValueError):
+            except KeyError, TypeError, ValueError:
                 skipped += 1
                 continue
             yield message

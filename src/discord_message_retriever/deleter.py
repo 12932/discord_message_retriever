@@ -112,9 +112,7 @@ def targets_from_log(messages, user_ids):
     easiest to find and finish off manually.
     """
     wanted = {str(uid) for uid in user_ids}
-    targets = [
-        message for message in messages if str((message.get("author") or {}).get("id")) in wanted
-    ]
+    targets = [message for message in messages if str((message.get("author") or {}).get("id")) in wanted]
     targets.sort(key=lambda m: int(m["id"]))
     return targets
 
@@ -218,10 +216,7 @@ def run_deletion(targets, delay, manifest_path):
     current_delay = delay
     streak = 0
 
-    logger.info(
-        f"Deleting {len(targets):,} message(s), {delay:.2f}s apart to start "
-        "- this is not reversible"
-    )
+    logger.info(f"Deleting {len(targets):,} message(s), {delay:.2f}s apart to start - this is not reversible")
 
     try:
         # Every outcome is flushed as it happens. A record of what was destroyed is the
@@ -235,10 +230,7 @@ def run_deletion(targets, delay, manifest_path):
                     status, detail, throttled = delete_message(message["channel_id"], message["id"])
                 except DiscordAccessError as exc:
                     aborted = str(exc)
-                    logger.error(
-                        f"Token rejected ({exc}); stopping with "
-                        f"{len(targets) - index:,} message(s) unattempted"
-                    )
+                    logger.error(f"Token rejected ({exc}); stopping with {len(targets) - index:,} message(s) unattempted")
                     break
                 counts[status] += 1
 
@@ -270,9 +262,7 @@ def run_deletion(targets, delay, manifest_path):
                 if status == STATUS_FAILED:
                     logger.warning(f"Message {message['id']}: {detail}")
                 elif status == STATUS_NO_ACCESS:
-                    logger.warning(
-                        f"No permission to delete {message['id']} in {message['channel_id']}"
-                    )
+                    logger.warning(f"No permission to delete {message['id']} in {message['channel_id']}")
                 bar()
 
                 # Pace every request except the last, so a single deletion is not
@@ -375,9 +365,7 @@ def main():
     done = set() if args.restart else already_done(manifest_path)
     if done:
         remaining = [m for m in targets if str(m["id"]) not in done]
-        logger.info(
-            f"{len(done):,} already settled in {manifest_path}; {len(remaining):,} left to delete"
-        )
+        logger.info(f"{len(done):,} already settled in {manifest_path}; {len(remaining):,} left to delete")
         targets = remaining
 
     if not args.confirm:

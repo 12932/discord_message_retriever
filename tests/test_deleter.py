@@ -145,9 +145,7 @@ def test_a_dead_token_aborts_instead_of_grinding(tmp_path, mock_api):
 
     mock_api(handler)
     targets = deleter.targets_from_log(MIXED, ["111", "222"])
-    counts, aborted = deleter.run_deletion(
-        targets, delay=0, manifest_path=str(tmp_path / "m.jsonl")
-    )
+    counts, aborted = deleter.run_deletion(targets, delay=0, manifest_path=str(tmp_path / "m.jsonl"))
 
     assert aborted, "a rejected token must abort the run"
     assert len(requested) == 1, "no further messages should be attempted"
@@ -242,9 +240,7 @@ def test_run_records_every_outcome_in_a_manifest(tmp_path, mock_api, monkeypatch
 
     mock_api(handler)
     targets = deleter.targets_from_log(MIXED, ["111"])
-    counts, aborted = deleter.run_deletion(
-        targets, delay=0, manifest_path=str(tmp_path / "m.jsonl")
-    )
+    counts, aborted = deleter.run_deletion(targets, delay=0, manifest_path=str(tmp_path / "m.jsonl"))
 
     assert aborted is None
     assert counts[deleter.STATUS_DELETED] == 1
@@ -390,9 +386,7 @@ def test_restart_ignores_the_manifest(tmp_path, mock_api, monkeypatch):
     log = write_log(tmp_path, MIXED)
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("DISCORD_TOKEN", "x")
-    (tmp_path / "deleted_111.jsonl").write_text(
-        json.dumps({"id": "1000", "status": deleter.STATUS_DELETED}) + "\n"
-    )
+    (tmp_path / "deleted_111.jsonl").write_text(json.dumps({"id": "1000", "status": deleter.STATUS_DELETED}) + "\n")
 
     requested = []
     client = mock_api(lambda r: (requested.append(str(r.url)), httpx.Response(204))[1])
@@ -411,9 +405,7 @@ def test_manifest_name_is_stable_across_runs():
 
 def test_already_done_tolerates_a_truncated_final_line(tmp_path):
     path = tmp_path / "m.jsonl"
-    path.write_text(
-        json.dumps({"id": "1", "status": deleter.STATUS_DELETED}) + '\n{"id": "2", "sta'
-    )
+    path.write_text(json.dumps({"id": "1", "status": deleter.STATUS_DELETED}) + '\n{"id": "2", "sta')
     assert deleter.already_done(str(path)) == {"1"}
 
 

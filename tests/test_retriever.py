@@ -132,11 +132,7 @@ def test_pages_arrive_oldest_first(mock_api):
 
 def test_until_id_stops_at_the_boundary(mock_api):
     mock_api(paging_handler([message(i) for i in range(1000, 1250)]))
-    ids = [
-        int(m["id"])
-        for page in retriever.iter_message_pages("100", 999, until_id=1150)
-        for m in page
-    ]
+    ids = [int(m["id"]) for page in retriever.iter_message_pages("100", 999, until_id=1150) for m in page]
     assert ids == list(range(1000, 1151)), "must not yield past until_id"
 
 
@@ -183,9 +179,7 @@ def test_writer_creates_no_file_when_nothing_written(tmp_path):
 
 
 def test_writer_failure_is_recorded_and_does_not_hang(tmp_path):
-    thread = threading.Thread(
-        target=retriever.write_worker, args=["/nonexistent-dir/x/out.txt"], daemon=True
-    )
+    thread = threading.Thread(target=retriever.write_worker, args=["/nonexistent-dir/x/out.txt"], daemon=True)
     thread.start()
     retriever.write_queue.put("dropped")
     retriever.stop_writer(thread)
@@ -220,9 +214,7 @@ def test_filename_keeps_id_and_extension():
 
 
 def test_logs_default_into_the_log_directory():
-    assert retriever.worker_filename("123", "general", "jsonl").startswith(
-        f"{retriever.DEFAULT_LOG_DIR}{os.sep}"
-    )
+    assert retriever.worker_filename("123", "general", "jsonl").startswith(f"{retriever.DEFAULT_LOG_DIR}{os.sep}")
 
 
 def test_an_empty_directory_means_the_working_directory():
@@ -277,11 +269,7 @@ def test_unnamed_group_dm_is_labelled_by_its_members(mock_api):
 
 def test_named_group_dm_keeps_its_name_and_counts_as_a_dm(mock_api):
     """The type field decides DM-ness; a group DM with a name is still not a guild."""
-    mock_api(
-        lambda request: httpx.Response(
-            200, json={"type": 3, "name": "the gang", "recipients": [{"username": "alice"}]}
-        )
-    )
+    mock_api(lambda request: httpx.Response(200, json={"type": 3, "name": "the gang", "recipients": [{"username": "alice"}]}))
     assert retriever.describe_channel("100") == ("the gang", 1, None, None)
 
 
@@ -300,21 +288,13 @@ def test_null_named_guild_channel_gets_a_placeholder(mock_api):
 
 def test_describe_channel_carries_last_message_id_as_an_int(mock_api):
     """The planner compares it against the log's cursor, so it must arrive parsed."""
-    mock_api(
-        lambda request: httpx.Response(
-            200, json={"name": "general", "guild_id": "77", "last_message_id": "1234"}
-        )
-    )
+    mock_api(lambda request: httpx.Response(200, json={"name": "general", "guild_id": "77", "last_message_id": "1234"}))
     assert retriever.describe_channel("100").last_message_id == 1234
 
 
 def test_unparsable_last_message_id_reads_as_unknown(mock_api):
     """Garbage must fall back to "no idea", which upstream treats as not idle."""
-    mock_api(
-        lambda request: httpx.Response(
-            200, json={"name": "general", "guild_id": "77", "last_message_id": "not-a-snowflake"}
-        )
-    )
+    mock_api(lambda request: httpx.Response(200, json={"name": "general", "guild_id": "77", "last_message_id": "not-a-snowflake"}))
     assert retriever.describe_channel("100").last_message_id is None
 
 
@@ -776,9 +756,7 @@ def test_guild_run_writes_exactly_one_non_empty_file(guild_api, monkeypatch, tmp
 
 def test_output_dir_can_be_overridden(guild_api, monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(
-        "sys.argv", ["prog", "600000000000000005", "json", "guild", "--output-dir", "elsewhere"]
-    )
+    monkeypatch.setattr("sys.argv", ["prog", "600000000000000005", "json", "guild", "--output-dir", "elsewhere"])
     assert run_main() == 0
 
     assert list(tmp_path.iterdir()) == [tmp_path / "elsewhere"]
@@ -819,9 +797,7 @@ def test_failed_channel_listing_makes_the_guild_run_exit_nonzero(monkeypatch, tm
     monkeypatch.setattr(
         retriever,
         "build_client",
-        lambda token: httpx.Client(
-            transport=httpx.MockTransport(lambda request: httpx.Response(500)), timeout=5
-        ),
+        lambda token: httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(500)), timeout=5),
     )
     monkeypatch.setenv("DISCORD_TOKEN", "test")
     monkeypatch.chdir(tmp_path)
