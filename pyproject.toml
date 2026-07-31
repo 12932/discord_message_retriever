@@ -1,6 +1,6 @@
 [project]
 name = "discord-message-retriever"
-version = "0.2.0"
+version = "0.3.0"
 description = "Retrieve (download) messages from a Discord guild, channel, or DM as text or JSONL."
 readme = "README.md"
 requires-python = ">=3.14"

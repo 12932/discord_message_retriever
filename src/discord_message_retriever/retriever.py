@@ -4,6 +4,7 @@ import datetime
 import json
 import os
 import queue
+import re
 import sys
 import threading
 import time
@@ -451,16 +452,18 @@ def get_message_count(channel_id, channel_type, guild_id=None, min_id=None):
     return data.get("total_results", 0) if data else None
 
 
-def get_first_message_id(channel_id, after_time=None):
+def get_first_message_id(channel_id, after_id=None):
     """Cursor positioned just before the first message we want from this channel.
 
-    With after_time this is the first message past that time; without it, the channel id
+    With after_id this is the first message past that cursor; without it, the channel id
     minus one is a snowflake predating every message in the channel. Returns None only
     when the channel is inaccessible or genuinely empty.
     """
     url = f"{DISCORD_API_ENDPOINT}/channels/{channel_id}/messages?limit=100"
-    if after_time:
-        url += f"&after={snowflake_from_time(after_time)}"
+    # Explicitly against None: zero is a legitimate cursor meaning "older than any
+    # message", which is what a pre-2015 --after clamps to.
+    if after_id is not None:
+        url += f"&after={after_id}"
     else:
         url += f"&after={int(channel_id) - 1}"
 
@@ -710,6 +713,67 @@ def snowflake_from_time(when):
     return str(max(milliseconds, 0) << 22)
 
 
+# Discord ids have been 18-19 digits since 2015. The longest all-digit form anyone would
+# plausibly type as a date is YYYYMMDD (8) or a millisecond unix timestamp (13), so
+# nothing shorter than this can be an id and nothing this long can be a date. Deciding
+# on length rather than magnitude is what keeps `--after 20230101` reading as a date.
+MIN_SNOWFLAKE_DIGITS = 17
+
+# arrow.dehumanize wants the article form for a quantity of one: "a day ago" parses and
+# "1 day ago" raises ValueError. Every unit takes "a" except "hour".
+RELATIVE_UNITS = ("second", "minute", "hour", "day", "week", "month", "year")
+_SINGULAR_RELATIVE = re.compile(rf"^\s*1\s+({'|'.join(RELATIVE_UNITS)})s?\b", re.IGNORECASE)
+
+# Units coarse enough that a day boundary is the friendlier reading. "2 months ago" means
+# a rough starting point, and flooring it keeps a re-run's cursor stable; "3 hours ago"
+# means three hours, and flooring that to midnight would reach back much further.
+COARSE_UNITS = ("day", "week", "month", "year")
+
+
+def normalise_relative(text):
+    """Rewrite "1 day ago" into the "a day ago" form arrow.dehumanize accepts."""
+
+    def article(match):
+        unit = match.group(1).lower()
+        return f"{'an' if unit == 'hour' else 'a'} {unit}"
+
+    return _SINGULAR_RELATIVE.sub(article, text.strip())
+
+
+def parse_after(text):
+    """`--after` as an exclusive snowflake cursor: everything newer than this is wanted.
+
+    Accepts a Discord message id, an absolute date, or a relative time. Raises ValueError
+    naming the accepted forms if none of them fit.
+
+    A message id is passed through untouched rather than routed through a datetime.
+    snowflake_from_time zeroes the low 22 bits, so that round trip lands fractionally
+    *before* the message named and would fetch it a second time - which, with
+    --download-attachments, means downloading its attachments again too.
+    """
+    text = text.strip()
+
+    if text.isdigit() and len(text) >= MIN_SNOWFLAKE_DIGITS:
+        return int(text)
+
+    with contextlib.suppress(arrow.parser.ParserError, ValueError):
+        return int(snowflake_from_time(arrow.get(text)))
+
+    normalised = normalise_relative(text)
+    try:
+        moment = arrow.utcnow().dehumanize(normalised)
+    except ValueError as exc:
+        raise ValueError(
+            f"Could not read {text!r} as a time or a message id. Give a Discord message "
+            f"id (1380972639073472543), a date (2023-01-01), or a relative time "
+            f'("2 months ago", "1 day ago", "3 hours ago").'
+        ) from exc
+
+    if any(unit in normalised.lower() for unit in COARSE_UNITS):
+        moment = moment.floor("day")
+    return int(snowflake_from_time(moment))
+
+
 def iter_message_pages(channel_id, after_id, until_id=None):
     """Walk a channel forwards from `after_id`, yielding pages oldest-first.
 
@@ -760,18 +824,21 @@ def iter_message_pages(channel_id, after_id, until_id=None):
             return
 
 
-def fetch_messages(channel_id, json_format, global_append=False, after_time=None, pipeline=None):
+def fetch_messages(channel_id, json_format, global_append=False, after_id=None, pipeline=None):
     """Retrieve one channel. Returns True if the channel was read to the end.
 
     A False return means the output for this channel is truncated - the caller is
     expected to surface that rather than treat the run as successful.
+
+    `after_id` is an exclusive snowflake cursor from parse_after, or None for the whole
+    channel.
 
     `pipeline` is a DownloadPool when attachments are wanted: each message's attachments
     are handed to it as the message arrives, so their signed URLs are spent while fresh
     instead of queueing until the end of a walk they might not outlive.
     """
     try:
-        first_message_id = get_first_message_id(channel_id, after_time)
+        first_message_id = get_first_message_id(channel_id, after_id)
     except DiscordApiError as exc:
         logger.error(f"Could not start channel {channel_id}: {exc}")
         return False
@@ -792,7 +859,7 @@ def fetch_messages(channel_id, json_format, global_append=False, after_time=None
             channel_id,
             "DM" if is_dm else "channel",
             None if is_dm else guild_id,
-            snowflake_from_time(after_time) if after_time else None,
+            after_id,
         )
     else:
         total_message_count = None
@@ -858,7 +925,11 @@ def main():
     parser.add_argument("id_type", choices=["guild", "channel", "dm"], help="ID type")
     parser.add_argument(
         "--after",
-        help="Retrieve messages after this time (e.g., '2 months ago', '2023-01-01')",
+        help=(
+            "Retrieve only messages newer than this. Takes a Discord message id "
+            "(1380972639073472543), a date (2023-01-01), or a relative time "
+            "('2 months ago', '1 day ago', '3 hours ago')."
+        ),
     )
     parser.add_argument(
         "--output-dir",
@@ -879,17 +950,17 @@ def main():
     is_json_format = args.format == "json"
     id_type = args.id_type
 
-    after_time = None
+    after_id = None
     if args.after:
         try:
-            after_time = arrow.get(args.after)
-        except arrow.parser.ParserError:
-            # try to parse as a relative human time
-            try:
-                after_time = arrow.utcnow().dehumanize(args.after).floor("day")
-            except ValueError:
-                logger.error(f"Invalid time format: {args.after}")
-                sys.exit(1)
+            after_id = parse_after(args.after)
+        except ValueError as exc:
+            logger.error(exc)
+            sys.exit(1)
+        logger.info(
+            f"Fetching only messages posted after "
+            f"{timestamp_from_snowflake(after_id):%Y-%m-%d %H:%M:%S} UTC"
+        )
 
     file_extension = "jsonl" if is_json_format else "txt"
 
@@ -968,7 +1039,7 @@ def main():
                 channel_id,
                 is_json_format,
                 merge_to_single_file,
-                after_time,
+                after_id,
                 pipeline=pipeline,
             ):
                 truncated_channels.append(channel_id)

@@ -37,9 +37,23 @@ uv run discord-message-retriever <id> <json|txt> <guild|channel|dm> \
   [--after TIME] [--output-dir DIR] [--download-attachments]
 ```
 
-`--after` accepts either an absolute date (`2023-01-01`) or a relative human phrase
-(`2 months ago`). `--download-attachments` is covered in its own section below, along
-with the flags that tune it.
+`--after` takes any of three forms:
+
+| Form | Example |
+|---|---|
+| a Discord message id | `1380972639073472543` |
+| an absolute date | `2023-01-01` |
+| a relative phrase | `2 months ago`, `1 day ago`, `3 hours ago` |
+
+The message id is the most precise of the three, and the one a log already gives you:
+paste back the id of the last message you kept and the run resumes exactly after it. Ids
+are used as-is rather than converted to a time and back, so the message you name is never
+re-fetched. Phrases of a day or coarser are floored to midnight UTC, which keeps a
+re-run's cursor stable; anything finer is taken literally, so `3 hours ago` means three
+hours rather than the start of today.
+
+`--download-attachments` is covered in its own section below, along with the flags that
+tune it.
 
 Examples:
 
@@ -49,6 +63,10 @@ uv run discord-message-retriever 600000000000000010 txt channel
 
 # A whole guild as JSONL, last two months only
 uv run discord-message-retriever 60000000000000009 json guild --after '2 months ago'
+
+# Resume exactly after a message you already have
+uv run discord-message-retriever 1500000000000000011 json channel \
+  --after 1380972639073472543 --download-attachments
 ```
 
 Logs are written to `logs/` as `discord_log_<id>_<name>_<timestamp>.<jsonl|txt>`. When a

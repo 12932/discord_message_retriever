@@ -622,6 +622,82 @@ def test_single_message_channel_is_not_skipped(mock_api):
     assert retriever.get_first_message_id("100") == 499
 
 
+# --- parsing --after ------------------------------------------------------------------
+
+
+def test_after_accepts_a_discord_message_id():
+    """The form the ids in a log are already in, so they can be pasted straight back."""
+    assert retriever.parse_after("1380972639073472543") == 1380972639073472543
+
+
+def test_a_message_id_is_not_rounded_through_a_datetime():
+    """The round trip zeroes the low 22 bits, landing before the message named.
+
+    Discord's `after` is exclusive, so a cursor even fractionally below the id would
+    hand that message back a second time - and re-download its attachments with it.
+    """
+    message_id = 1380972639073472543
+    as_time = retriever.timestamp_from_snowflake(message_id)
+    round_tripped = int(retriever.snowflake_from_time(as_time))
+
+    assert round_tripped < message_id, "the round trip really does lose the low bits"
+    assert retriever.parse_after(str(message_id)) == message_id
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["1 day ago", "1 hour ago", "1 minute ago", "1 month ago", "1 year ago", "1 week ago"],
+)
+def test_after_accepts_a_quantity_of_one(text):
+    """arrow.dehumanize wants "a day ago" and raises on "1 day ago"; users type both."""
+    assert retriever.parse_after(text) > 0
+
+
+@pytest.mark.parametrize("text", ["2 months ago", "3 hours ago", "30 minutes ago", "2 days ago"])
+def test_after_still_accepts_the_plural_forms(text):
+    assert retriever.parse_after(text) > 0
+
+
+def test_sub_day_units_are_not_floored_to_midnight():
+    """Flooring "3 hours ago" to the day reaches back much further than asked."""
+    three_hours = retriever.timestamp_from_snowflake(retriever.parse_after("3 hours ago"))
+    now = datetime.datetime.now(datetime.UTC)
+
+    assert datetime.timedelta(hours=2) < now - three_hours < datetime.timedelta(hours=4)
+
+
+def test_coarse_units_are_floored_for_a_stable_cursor():
+    """A phrase like '2 months ago' is a rough boundary, so flooring steadies a re-run."""
+    moment = retriever.timestamp_from_snowflake(retriever.parse_after("2 months ago"))
+
+    assert (moment.hour, moment.minute, moment.second) == (0, 0, 0)
+
+
+def test_after_accepts_an_absolute_date():
+    parsed = retriever.timestamp_from_snowflake(retriever.parse_after("2023-01-01"))
+
+    assert (parsed.year, parsed.month, parsed.day) == (2023, 1, 1)
+
+
+def test_an_all_digit_date_is_not_mistaken_for_a_message_id():
+    """20230101 is eight digits; a real id is 18-19, so length keeps them apart."""
+    parsed = retriever.timestamp_from_snowflake(retriever.parse_after("20230101"))
+
+    assert parsed.year == 2023
+
+
+def test_after_before_the_discord_epoch_clamps_to_zero():
+    assert retriever.parse_after("2010-01-01") == 0
+
+
+def test_unparseable_after_names_the_accepted_forms():
+    with pytest.raises(ValueError) as excinfo:
+        retriever.parse_after("whenever o'clock")
+
+    message = str(excinfo.value)
+    assert "message id" in message and "2023-01-01" in message and "2 months ago" in message
+
+
 # --- the --after time filter ---------------------------------------------------------
 
 
@@ -642,7 +718,7 @@ def test_after_seeds_the_cursor_and_never_duplicates_the_param(mock_api):
         return httpx.Response(200, json=[])
 
     mock_api(handler)
-    retriever.fetch_messages("100", json_format=True, after_time=arrow.get("2024-01-01"))
+    retriever.fetch_messages("100", json_format=True, after_id=retriever.parse_after("2024-01-01"))
 
     pages = [u for u in urls if "/messages?" in u and "search" not in u]
     assert all(u.count("after=") == 1 for u in pages), "duplicate after= breaks pagination"
