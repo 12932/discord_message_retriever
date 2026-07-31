@@ -754,7 +754,7 @@ def test_interrupted_topup_saves_attachment_jobs_for_rescue(monkeypatch, tmp_pat
     monkeypatch.setattr(attachments, "download_attachment", blocked_download)
     monkeypatch.setattr(attachments, "DOWNLOAD_ABANDON_GRACE", 0.05)
 
-    def fake_topup_channel(channel_id, after_id, bar=None, pipeline=None):
+    def fake_topup_channel(channel_id, after_id, bar=None, pipeline=None, emote_pipeline=None):
         pipeline.submit([job])
         raise KeyboardInterrupt
 

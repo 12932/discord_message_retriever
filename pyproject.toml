@@ -22,6 +22,7 @@ discord-attachment-rescue = "discord_message_retriever.attachments:main"
 discord-attachment-compress = "discord_message_retriever.attachments:compress_main"
 discord-attachment-reindex = "discord_message_retriever.attachments:reindex_main"
 discord-attachment-verify = "discord_message_retriever.attachments:verify_main"
+discord-emote-download = "discord_message_retriever.emotes:main"
 
 [build-system]
 requires = ["uv_build>=0.11,<0.12"]

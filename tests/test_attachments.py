@@ -892,7 +892,14 @@ def test_retriever_interrupt_saves_attachment_jobs(monkeypatch, tmp_path):
     monkeypatch.setattr(attachments, "download_attachment", blocked_download)
     monkeypatch.setattr(attachments, "DOWNLOAD_ABANDON_GRACE", 0.05)
 
-    def fake_fetch(channel_id, json_format, global_append=False, after_id=None, pipeline=None):
+    def fake_fetch(
+        channel_id,
+        json_format,
+        global_append=False,
+        after_id=None,
+        pipeline=None,
+        emote_pipeline=None,
+    ):
         pipeline.submit([saved])
         raise KeyboardInterrupt
 

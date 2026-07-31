@@ -324,6 +324,70 @@ compression to a manual 7-Zip pass afterwards. Level 3 shrinks a real log 21.8×
 verified crash-recovery story, and the concerns live in
 [ZSTD_FEASIBILITY_INVESTIGATION.md](ZSTD_FEASIBILITY_INVESTIGATION.md).
 
+# Emotes and stickers
+
+A message that is nothing but `<:forsenScoots:1053336389900582952>` is unreadable without
+the image, so `--download-emotes` saves the custom emotes and stickers the messages refer
+to. One flag covers both.
+
+```sh
+# During a run, alongside the message walk
+uv run discord-message-retriever 60000000000000009 json guild --download-emotes
+
+# Or from a log you already have — no Discord token needed
+uv run discord-emote-download logs/discord_log_....jsonl
+```
+
+Files land flat in `emotes/` and `stickers/`, named `{name}_{id}.{ext}` — for example
+`emotes/forsenSkol_1474647148015648838.webp` and `stickers/Wave_749054660769218631.json`.
+That matches the naming used by the standalone Rust downloader, so the two can share a
+directory. Characters that cannot appear in a path (`\ / ? : < > | * # "` and control
+characters) become `_`, one for one; unicode and spaces are kept, so a sticker called
+`Furry Snow Leopard Hmmm` keeps its spaces. Trailing spaces survive too, which is fine on
+macOS and Linux and produces names Windows will not open.
+
+**This section is short for a reason.** Unlike attachments, these CDN links carry no
+signature and never expire, and the CDN needs no authentication. Nothing is urgent and
+nothing can be lost, so there is no rescue file, no 24-hour deadline and no two-stage
+spool. And because an emote id is already a unique, permanent identity, there is no
+content addressing, no hashing, no index and no blob store — the id in the filename is
+the key. An interrupted run loses only what was in flight; re-run it, or point
+`discord-emote-download` at the log, and it picks up exactly where it left off.
+
+Everything is found in the messages themselves — the inline `<:name:id>` markup and each
+message's reactions — rather than from the guild emoji endpoint. That costs no
+rate-limited requests and works on a log from a guild you have since left. Reactions
+matter: in a 200k-message sample they carried 28% of the distinct emote ids that never
+appeared inline.
+
+Two rules in the fetch are worth knowing, because both prevent silently storing a worse
+version of an asset:
+
+- **Animated emotes try GIF, then WebP, then PNG.** Discord answers 415 for some animated
+  GIFs while still serving an animated WebP, so asking for the PNG earlier would succeed,
+  raise nothing, and store a single frame.
+- **Stickers switch on their declared `format_type`, never probing.** An APNG sticker also
+  serves valid Lottie JSON, so a probe would store a vector animation for a raster
+  sticker and never notice. Lottie stickers (roughly a third of all sticker traffic) are
+  saved as raw Bodymovin `.json`; they need a Lottie player, not an image viewer.
+
+Re-running is cheap and safe. Whether an id is already stored is answered from a single
+`os.scandir()` per directory held in memory for the whole run, keyed on the id alone — so
+a renamed emote is not downloaded twice, an emote saved as `.webp` last run never
+re-requests the `.gif` that was never there, and a repeated emote costs one dictionary
+lookup rather than a filesystem check.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--download-emotes` | off | save emotes and stickers as well |
+| `--emote-dir` | `emotes` | where emotes go |
+| `--sticker-dir` | `stickers` | where stickers go |
+| `--emote-workers` | 8 | parallel downloads |
+
+Failures are appended to `emotes.failed.jsonl` / `stickers.failed.jsonl`. An emote that has
+been deleted from Discord is reported as `unavailable` rather than failed, and does not
+fail the run — a re-run would give the identical answer.
+
 # Incremental top-ups
 
 `discord-log-topup` fetches only what has been posted since an existing log was taken.

@@ -16,6 +16,10 @@ discord_log_*
 discordLog_*
 discord_topup_*
 
+# Downloaded emotes and stickers (thousands of small files; never commit)
+emotes/
+stickers/
+
 # Downloaded attachments, their compression spool, and recovery files (large; never commit)
 attachments/
 attachments_to_be_compressed/

@@ -19,6 +19,7 @@ from alive_progress import alive_bar
 from loguru import logger
 
 from discord_message_retriever import attachments as attachments_module
+from discord_message_retriever import emotes as emotes_module
 
 # Constants
 DISCORD_API_ENDPOINT = "https://discord.com/api/v9"
@@ -190,11 +191,7 @@ def parse_jsonmsg_to_text(jsonmsg, channel_name):
     # The placeholder must parse as a real datetime: the merged-file sort reads these
     # timestamps back, and the old "0000-00-00" crashed strptime at the very end of a
     # run. The epoch predates every Discord message, so it sorts first.
-    timestamp_human = (
-        timestamp_from_snowflake(message_id).strftime("%Y-%m-%d %H:%M:%S")
-        if message_id
-        else "1970-01-01 00:00:00"
-    )
+    timestamp_human = timestamp_from_snowflake(message_id).strftime("%Y-%m-%d %H:%M:%S") if message_id else "1970-01-01 00:00:00"
     author = jsonmsg.get("author", {})
     author_name = author.get("username", "Unknown").replace(" ", "")
     discriminator = author.get("discriminator", "0000")
@@ -204,10 +201,7 @@ def parse_jsonmsg_to_text(jsonmsg, channel_name):
     for attachment in jsonmsg.get("attachments", []):
         content += f" {attachment.get('url', '')}"
 
-    return (
-        f"[{timestamp_human} UTC] #{channel_name} "
-        f"<{author_id}> {author_name}#{discriminator}: {content}"
-    )
+    return f"[{timestamp_human} UTC] #{channel_name} <{author_id}> {author_name}#{discriminator}: {content}"
 
 
 def request_api_data(url):
@@ -230,9 +224,7 @@ def request_api_data(url):
                 raise DiscordAccessError(f"HTTP {response.status_code} for {url}")
             if not is_retryable_status(response.status_code):
                 if response.is_error:
-                    raise DiscordApiError(
-                        f"HTTP {response.status_code} for {url}: {response.text[:200]}"
-                    )
+                    raise DiscordApiError(f"HTTP {response.status_code} for {url}: {response.text[:200]}")
                 try:
                     return response.json()
                 except json.JSONDecodeError as exc:
@@ -242,9 +234,7 @@ def request_api_data(url):
 
         if attempt == MAX_ATTEMPTS:
             break
-        logger.warning(
-            f"{last_error} for {url} - retrying in {delay:.1f}s (attempt {attempt}/{MAX_ATTEMPTS})"
-        )
+        logger.warning(f"{last_error} for {url} - retrying in {delay:.1f}s (attempt {attempt}/{MAX_ATTEMPTS})")
         time.sleep(delay)
 
     raise DiscordApiError(f"gave up on {url} after {MAX_ATTEMPTS} attempts: {last_error}")
@@ -435,15 +425,9 @@ def get_message_count(channel_id, channel_type, guild_id=None, min_id=None):
         # max_id is an upper snowflake bound on the search. This constant decodes to
         # 2030-02-09, i.e. "everything" - it is a far-future sentinel, not a real limit.
         # It excludes nothing today and only skews the progress bar if it ever expires.
-        url = (
-            f"{DISCORD_API_ENDPOINT}/channels/{channel_id}/messages/search"
-            f"?max_id=1999999992378852352&include_nsfw=true"
-        )
+        url = f"{DISCORD_API_ENDPOINT}/channels/{channel_id}/messages/search?max_id=1999999992378852352&include_nsfw=true"
     else:
-        url = (
-            f"{DISCORD_API_ENDPOINT}/guilds/{guild_id}/messages/search"
-            f"?channel_id={channel_id}&include_nsfw=true"
-        )
+        url = f"{DISCORD_API_ENDPOINT}/guilds/{guild_id}/messages/search?channel_id={channel_id}&include_nsfw=true"
 
     if min_id:
         url += f"&min_id={min_id}"
@@ -508,7 +492,7 @@ def _parse_snowflake(value):
     """`value` as an int snowflake, or None when it is absent or not one."""
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return None
 
 
@@ -526,12 +510,8 @@ def describe_channel_object(data):
         # Group DMs may carry a custom name; without one, label them by their members.
         recipients = data.get("recipients") or []
         names = ", ".join(r.get("username", "Unknown User") for r in recipients)
-        return ChannelDescription(
-            data.get("name") or names or "Unknown User", 1, None, last_message_id
-        )
-    return ChannelDescription(
-        data.get("name") or "Unknown Channel", 0, data.get("guild_id"), last_message_id
-    )
+        return ChannelDescription(data.get("name") or names or "Unknown User", 1, None, last_message_id)
+    return ChannelDescription(data.get("name") or "Unknown Channel", 0, data.get("guild_id"), last_message_id)
 
 
 def describe_channel(channel_id):
@@ -784,10 +764,7 @@ def iter_message_pages(channel_id, after_id, until_id=None):
     cursor = int(after_id)
 
     while True:
-        url = (
-            f"{DISCORD_API_ENDPOINT}/channels/{channel_id}/messages"
-            f"?after={cursor}&limit={MSG_LIMIT}"
-        )
+        url = f"{DISCORD_API_ENDPOINT}/channels/{channel_id}/messages?after={cursor}&limit={MSG_LIMIT}"
         page = request_api_data(url)
         if not page:
             return
@@ -824,7 +801,14 @@ def iter_message_pages(channel_id, after_id, until_id=None):
             return
 
 
-def fetch_messages(channel_id, json_format, global_append=False, after_id=None, pipeline=None):
+def fetch_messages(
+    channel_id,
+    json_format,
+    global_append=False,
+    after_id=None,
+    pipeline=None,
+    emote_pipeline=None,
+):
     """Retrieve one channel. Returns True if the channel was read to the end.
 
     A False return means the output for this channel is truncated - the caller is
@@ -836,6 +820,10 @@ def fetch_messages(channel_id, json_format, global_append=False, after_id=None, 
     `pipeline` is a DownloadPool when attachments are wanted: each message's attachments
     are handed to it as the message arrives, so their signed URLs are spent while fresh
     instead of queueing until the end of a walk they might not outlive.
+
+    `emote_pipeline` is an EmotePool when emotes and stickers are wanted. It rides along
+    with the walk for tidiness rather than urgency - those URLs are unsigned and never
+    expire, so unlike the attachments there is nothing to outrun.
     """
     try:
         first_message_id = get_first_message_id(channel_id, after_id)
@@ -844,10 +832,7 @@ def fetch_messages(channel_id, json_format, global_append=False, after_id=None, 
         return False
 
     if not first_message_id:
-        logger.warning(
-            f"Couldn't get first message of channel {channel_id}. "
-            "(Our current roles likely don't allow access to it)"
-        )
+        logger.warning(f"Couldn't get first message of channel {channel_id}. (Our current roles likely don't allow access to it)")
         return True
 
     # One request for name, DM-ness and guild id together, rather than three.
@@ -868,10 +853,7 @@ def fetch_messages(channel_id, json_format, global_append=False, after_id=None, 
     # unavailable count is normal. It drives the progress bar and nothing else - it must
     # never decide whether a channel gets read.
     if not total_message_count:
-        logger.info(
-            f"Message count unavailable for #{channel_name} (search may be restricted); "
-            "progress will be unbounded"
-        )
+        logger.info(f"Message count unavailable for #{channel_name} (search may be restricted); progress will be unbounded")
 
     total_processed = 0
 
@@ -879,6 +861,10 @@ def fetch_messages(channel_id, json_format, global_append=False, after_id=None, 
     with (
         alive_bar(total=total_message_count or None) as bar,
         pipeline.report_to(bar) if pipeline else contextlib.nullcontext(),
+        # A bar has one text slot, so only one pool may write it. The attachment pool
+        # wins when both are running: it is the one racing expiring URLs, so its
+        # progress is the one worth watching.
+        emote_pipeline.report_to(bar, text=pipeline is None) if emote_pipeline else contextlib.nullcontext(),
     ):
         try:
             for page in iter_message_pages(channel_id, first_message_id):
@@ -899,11 +885,15 @@ def fetch_messages(channel_id, json_format, global_append=False, after_id=None, 
                             write_queue.put(formatted.replace("\n", " ").strip())
                     if pipeline is not None:
                         pipeline.submit(attachments_module.collect_jobs(message))
+                    if emote_pipeline is not None:
+                        emote_pipeline.submit(emotes_module.collect_jobs(message))
 
                 if pipeline is not None:
                     # Keeps the tally, the failures file and the bar text moving even
                     # through stretches of messages that carry no attachments.
                     pipeline.drain_results()
+                if emote_pipeline is not None:
+                    emote_pipeline.drain_results()
         except DiscordApiError as exc:
             logger.error(f"Channel {channel_id} truncated after {total_processed} messages: {exc}")
             return False
@@ -917,9 +907,7 @@ def fetch_messages(channel_id, json_format, global_append=False, after_id=None, 
 def main():
     global HTTPX_CLIENT
 
-    parser = argparse.ArgumentParser(
-        description="Retrieve Discord messages with optional time filter."
-    )
+    parser = argparse.ArgumentParser(description="Retrieve Discord messages with optional time filter.")
     parser.add_argument("id", help="Channel or guild ID")
     parser.add_argument("format", choices=["json", "txt"], help="Output format")
     parser.add_argument("id_type", choices=["guild", "channel", "dm"], help="ID type")
@@ -935,14 +923,15 @@ def main():
         "--output-dir",
         default=DEFAULT_LOG_DIR,
         help=(
-            f"Directory to write the log into, created if needed "
-            f"(default: {DEFAULT_LOG_DIR}). Pass '' to write to the working directory."
+            f"Directory to write the log into, created if needed (default: {DEFAULT_LOG_DIR}). Pass '' to write to the working directory."
         ),
     )
     attachments_module.add_arguments(parser)
+    emotes_module.add_arguments(parser)
 
     args = parser.parse_args()
     attachments_module.validate_arguments(args)
+    emotes_module.validate_arguments(args)
 
     HTTPX_CLIENT = build_client(get_auth_token())
 
@@ -957,10 +946,7 @@ def main():
         except ValueError as exc:
             logger.error(exc)
             sys.exit(1)
-        logger.info(
-            f"Fetching only messages posted after "
-            f"{timestamp_from_snowflake(after_id):%Y-%m-%d %H:%M:%S} UTC"
-        )
+        logger.info(f"Fetching only messages posted after {timestamp_from_snowflake(after_id):%Y-%m-%d %H:%M:%S} UTC")
 
     file_extension = "jsonl" if is_json_format else "txt"
 
@@ -997,9 +983,7 @@ def main():
         else:
             channel_ids = [channel_or_guild_id]
         if not is_dm and channel_type in THREAD_PARENT_TYPES:
-            threads, thread_failures = collect_threads(
-                channel_guild_id, [channel], parent_id=channel_or_guild_id
-            )
+            threads, thread_failures = collect_threads(channel_guild_id, [channel], parent_id=channel_or_guild_id)
             if threads:
                 logger.info(f"Found {len(threads)} thread(s) to archive")
             channel_ids += [t.id for t in threads]
@@ -1019,8 +1003,18 @@ def main():
     # CPU-heavy AVIF encoding is a separate, local-only phase after the walk.
     pipeline = None
     if args.download_attachments:
-        pipeline = attachments_module.DownloadPool(
-            args.attachment_dir, attachments_module.settings_from_args(args)
+        pipeline = attachments_module.DownloadPool(args.attachment_dir, attachments_module.settings_from_args(args))
+
+    # Emotes and stickers ride along with the walk for tidiness rather than urgency: their
+    # CDN links carry no signature and never expire, so an interrupt here loses nothing
+    # and `discord-emote-download` can always redo the work from the log afterwards.
+    emote_pipeline = None
+    if args.download_emotes:
+        emote_pipeline = emotes_module.EmotePool(
+            args.emote_dir,
+            args.sticker_dir,
+            emotes_module.settings_from_args(args),
+            workers=args.emote_workers,
         )
 
     # Text lines from a multi-channel run are buffered in memory and merged into one
@@ -1041,6 +1035,7 @@ def main():
                 merge_to_single_file,
                 after_id,
                 pipeline=pipeline,
+                emote_pipeline=emote_pipeline,
             ):
                 truncated_channels.append(channel_id)
     except KeyboardInterrupt:
@@ -1111,20 +1106,13 @@ def main():
 
         if not interrupted and not args.defer_compression:
             try:
-                compress_counts = attachments_module.run_compress_phase(
-                    args.attachment_dir, attachments_module.settings_from_args(args)
-                )
+                compress_counts = attachments_module.run_compress_phase(args.attachment_dir, attachments_module.settings_from_args(args))
             except KeyboardInterrupt:
                 interrupted = True
-                logger.warning(
-                    "Compression interrupted - nothing is lost; resume any time with "
-                    "`discord-attachment-compress`"
-                )
+                logger.warning("Compression interrupted - nothing is lost; resume any time with `discord-attachment-compress`")
             else:
                 if compress_counts:
-                    logger.info(
-                        f"Attachment compression: {attachments_module.summarise(compress_counts)}"
-                    )
+                    logger.info(f"Attachment compression: {attachments_module.summarise(compress_counts)}")
 
         remaining_spool = attachments_module.spooled_files(args.attachment_dir)
         if remaining_spool:
@@ -1135,6 +1123,29 @@ def main():
             )
         if os.path.isdir(args.attachment_dir):
             written_paths.append(args.attachment_dir)
+
+    emote_counts = Counter()
+    if emote_pipeline is not None:
+        try:
+            # No abandon() to mirror: an interrupt here strands no URL, so the tail is
+            # simply dropped and close() tallies whatever already landed. Anything missed
+            # is still in the log, and `discord-emote-download` will pick it up.
+            if not interrupted:
+                emote_pipeline.finish()
+        except KeyboardInterrupt:
+            interrupted = True
+            logger.warning("Interrupted while emote downloads were draining - nothing is lost")
+        finally:
+            emote_pipeline.close()
+
+        emote_counts = emote_pipeline.counts
+        if emote_pipeline.submitted or emote_pipeline.seen:
+            logger.info(f"Emotes and stickers: {emotes_module.summarise(emote_counts)}")
+        else:
+            logger.info("No emotes or stickers found in the retrieved messages")
+        for directory in (args.emote_dir, args.sticker_dir):
+            if os.path.isdir(directory):
+                written_paths.append(directory)
 
     if writer_failed.is_set():
         logger.error(f"Output was NOT written: the writer could not use {filename}")
@@ -1160,6 +1171,17 @@ def main():
             f"{compress_counts[attachments_module.STATUS_FAILED]} attachment(s) would not "
             "compress and stay spooled; retry with `discord-attachment-compress` - no "
             "deadline, the bytes are local."
+        )
+        sys.exit(1)
+
+    # Only STATUS_FAILED reaches here. A deleted emote (unavailable) or an unrecognised
+    # sticker format would answer the same on every future run, so failing the run for
+    # them would be an exit code nobody could ever clear.
+    if emote_counts[emotes_module.STATUS_FAILED]:
+        logger.error(
+            f"{emote_counts[emotes_module.STATUS_FAILED]} emote/sticker download(s) failed. "
+            "Re-run whenever suits, or point `discord-emote-download` at the log - these "
+            "URLs never expire, so nothing was lost."
         )
         sys.exit(1)
 

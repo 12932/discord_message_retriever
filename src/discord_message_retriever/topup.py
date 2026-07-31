@@ -20,6 +20,7 @@ from alive_progress import alive_bar
 from loguru import logger
 
 from discord_message_retriever import attachments as attachments_module
+from discord_message_retriever import emotes as emotes_module
 from discord_message_retriever import retriever
 from discord_message_retriever.backoff import DEFAULT_DATA_DIR, AccessBackoff, format_delay
 from discord_message_retriever.dormancy import ThreadSchedule
@@ -99,7 +100,7 @@ def channel_label(name, channel_id, width=MAX_LABEL_WIDTH):
     return f"#{name[:room]}… ({channel_id})"
 
 
-def topup_channel(channel_id, after_id, bar=None, pipeline=None):
+def topup_channel(channel_id, after_id, bar=None, pipeline=None, emote_pipeline=None):
     """Queue every message in `channel_id` newer than `after_id`.
 
     Returns (count, status) where status is "ok", "no-access" or "truncated". A truncated
@@ -108,6 +109,11 @@ def topup_channel(channel_id, after_id, bar=None, pipeline=None):
     `pipeline` is a DownloadPool when attachments are wanted; their signed URLs are
     spent in the background as each page arrives, which matters doubly here - in
     --append mode the cursor moves past these messages for good.
+
+    `emote_pipeline` is an EmotePool when emotes and stickers are wanted, and carries
+    none of that urgency: those URLs never expire, and the log itself is a permanent
+    record of every id in it, so anything missed here can be fetched later with
+    `discord-emote-download` pointed at the log.
     """
     count = 0
     try:
@@ -118,11 +124,15 @@ def topup_channel(channel_id, after_id, bar=None, pipeline=None):
                 retriever.write_queue.put(json.dumps(message))
                 if pipeline is not None:
                     pipeline.submit(attachments_module.collect_jobs(message))
+                if emote_pipeline is not None:
+                    emote_pipeline.submit(emotes_module.collect_jobs(message))
             count += len(page)
             if bar:
                 bar(len(page))
             if pipeline is not None:
                 pipeline.drain_results()
+            if emote_pipeline is not None:
+                emote_pipeline.drain_results()
     except DiscordAccessError as exc:
         logger.warning(f"Skipping channel {channel_id}: {exc}")
         return count, "no-access"
@@ -143,11 +153,7 @@ def channel_is_idle(description, after_id):
     fetch remains the ground truth, so a stale verdict costs an estimate, never a
     message. Absent or unparsable reads as not idle, which is the old behavior.
     """
-    return (
-        description is not None
-        and description.last_message_id is not None
-        and description.last_message_id <= after_id
-    )
+    return description is not None and description.last_message_id is not None and description.last_message_id <= after_id
 
 
 def plan_targets(
@@ -263,13 +269,8 @@ def plan_targets(
                 # backing off on those would stop reading channels we can still read.
                 if backoff is not None:
                     wait = backoff.record_refusal(channel_id)
-                    logger.warning(
-                        f"No access to channel {channel_id}; not asking again for "
-                        f"{format_delay(wait)}"
-                    )
-                deferred.append(
-                    Deferral(channel_id, backoff.wait_remaining(channel_id) if backoff else 0)
-                )
+                    logger.warning(f"No access to channel {channel_id}; not asking again for {format_delay(wait)}")
+                deferred.append(Deferral(channel_id, backoff.wait_remaining(channel_id) if backoff else 0))
                 bar()
                 continue
 
@@ -314,8 +315,7 @@ def plan_targets(
         # Partial coverage would let the bar finish early, so say why.
         shown = ", ".join(unavailable[:3]) + ("..." if len(unavailable) > 3 else "")
         logger.info(
-            f"No estimate for {len(unavailable)} channel(s) ({shown}); "
-            "search may be restricted there, so the total is a lower bound"
+            f"No estimate for {len(unavailable)} channel(s) ({shown}); search may be restricted there, so the total is a lower bound"
         )
 
     return plan, estimated_total, deferred
@@ -388,10 +388,7 @@ def discover_new_channels(known_channel_ids, backoff=None):
         if backoff is not None:
             listable = [c for c in channels if backoff.due(c.get("id"))]
             if len(listable) != len(channels):
-                logger.info(
-                    f"Not listing threads for {len(channels) - len(listable)} channel(s) "
-                    f"under access backoff"
-                )
+                logger.info(f"Not listing threads for {len(channels) - len(listable)} channel(s) under access backoff")
 
         threads, thread_failures = collect_threads(guild_id, listable)
         candidates.extend(t.id for t in threads)
@@ -399,9 +396,7 @@ def discover_new_channels(known_channel_ids, backoff=None):
 
         known = set(known_channel_ids)
         new = [cid for cid in dict.fromkeys(candidates) if cid not in known]
-        return Discovery(
-            guild_id, new, failures, {t.id: t.last_message_id for t in threads if t.is_thread}
-        )
+        return Discovery(guild_id, new, failures, {t.id: t.last_message_id for t in threads if t.is_thread})
 
     logger.warning("Could not determine a guild from the log; topping up only what it covers")
     return Discovery(None, [], [], {})
@@ -480,14 +475,12 @@ def build_summary(results, total_new, output_path, deferred=(), appending=False)
     dormant = [d for d in deferred if d.reason == "dormant"]
     if no_access:
         out.append(
-            f"  {len(no_access)} channel(s) not asked about (no access recently); "
-            f"next check in {format_delay(soonest_wait(no_access))}"
+            f"  {len(no_access)} channel(s) not asked about (no access recently); next check in {format_delay(soonest_wait(no_access))}"
         )
         out.append("    override the schedule with --recheck-all")
     if dormant:
         out.append(
-            f"  {len(dormant):,} thread(s) not checked (nothing new for a long time); "
-            f"next check in {format_delay(soonest_wait(dormant))}"
+            f"  {len(dormant):,} thread(s) not checked (nothing new for a long time); next check in {format_delay(soonest_wait(dormant))}"
         )
         out.append("    override the schedule with --recheck-threads")
     if incomplete:
@@ -504,9 +497,7 @@ def build_summary(results, total_new, output_path, deferred=(), appending=False)
 
 
 def main():
-    parser = argparse.ArgumentParser(
-        description="Fetch Discord messages posted since an existing JSONL log was taken."
-    )
+    parser = argparse.ArgumentParser(description="Fetch Discord messages posted since an existing JSONL log was taken.")
     parser.add_argument("logfile", help="Existing .jsonl log to top up from (uncompressed)")
     parser.add_argument(
         "--append",
@@ -540,8 +531,10 @@ def main():
         ),
     )
     attachments_module.add_arguments(parser)
+    emotes_module.add_arguments(parser)
     args = parser.parse_args()
     attachments_module.validate_arguments(args)
+    emotes_module.validate_arguments(args)
 
     retriever.HTTPX_CLIENT = build_client(get_auth_token())
 
@@ -593,8 +586,17 @@ def main():
     # retriever - the URLs these pages return are freshly signed and short-lived.
     pipeline = None
     if args.download_attachments:
-        pipeline = attachments_module.DownloadPool(
-            args.attachment_dir, attachments_module.settings_from_args(args)
+        pipeline = attachments_module.DownloadPool(args.attachment_dir, attachments_module.settings_from_args(args))
+
+    # Unlike the attachment pipeline above, this one is under no time pressure at all -
+    # see topup_channel.
+    emote_pipeline = None
+    if args.download_emotes:
+        emote_pipeline = emotes_module.EmotePool(
+            args.emote_dir,
+            args.sticker_dir,
+            emotes_module.settings_from_args(args),
+            workers=args.emote_workers,
         )
 
     results = []
@@ -618,9 +620,11 @@ def main():
         with (
             alive_bar(total=estimated_total or None, title="Messages") as bar,
             pipeline.report_to(bar) if pipeline else contextlib.nullcontext(),
+            # One text slot per bar, so the attachment pool wins when both are running.
+            emote_pipeline.report_to(bar, text=pipeline is None) if emote_pipeline else contextlib.nullcontext(),
         ):
             for channel_id, after_id, note, name in plan:
-                count, status = topup_channel(channel_id, after_id, bar, pipeline=pipeline)
+                count, status = topup_channel(channel_id, after_id, bar, pipeline=pipeline, emote_pipeline=emote_pipeline)
                 results.append((name, channel_id, count, status, note))
                 total_new += count
                 # A channel can pass the planning probe and still refuse the messages
@@ -647,9 +651,7 @@ def main():
         backoff.save()
         schedule.save()
 
-    print(
-        "\n".join(build_summary(results, total_new, output_path, deferred, appending=args.append))
-    )
+    print("\n".join(build_summary(results, total_new, output_path, deferred, appending=args.append)))
 
     # The downloads ran alongside the fetch; only the in-flight tail is left. On an
     # interrupt the unresolved jobs are saved instead of dropped - in --append mode the
@@ -678,20 +680,13 @@ def main():
 
         if not interrupted and not args.defer_compression:
             try:
-                compress_counts = attachments_module.run_compress_phase(
-                    args.attachment_dir, attachments_module.settings_from_args(args)
-                )
+                compress_counts = attachments_module.run_compress_phase(args.attachment_dir, attachments_module.settings_from_args(args))
             except KeyboardInterrupt:
                 interrupted = True
-                logger.warning(
-                    "Compression interrupted - nothing is lost; resume any time with "
-                    "`discord-attachment-compress`"
-                )
+                logger.warning("Compression interrupted - nothing is lost; resume any time with `discord-attachment-compress`")
             else:
                 if compress_counts:
-                    logger.info(
-                        f"Attachment compression: {attachments_module.summarise(compress_counts)}"
-                    )
+                    logger.info(f"Attachment compression: {attachments_module.summarise(compress_counts)}")
 
         remaining_spool = attachments_module.spooled_files(args.attachment_dir)
         if remaining_spool:
@@ -700,6 +695,24 @@ def main():
                 f"`discord-attachment-compress` whenever convenient - the bytes are local, "
                 f"so there is no deadline"
             )
+
+    emote_counts = Counter()
+    if emote_pipeline is not None:
+        try:
+            # No abandon() to mirror: nothing here can be stranded by an interrupt.
+            if not interrupted:
+                emote_pipeline.finish()
+        except KeyboardInterrupt:
+            interrupted = True
+            logger.warning("Interrupted while emote downloads were draining - nothing is lost")
+        finally:
+            emote_pipeline.close()
+
+        emote_counts = emote_pipeline.counts
+        if emote_pipeline.submitted or emote_pipeline.seen:
+            logger.info(f"Emotes and stickers: {emotes_module.summarise(emote_counts)}")
+        else:
+            logger.info("No emotes or stickers found in the new messages")
 
     if retriever.writer_failed.is_set():
         logger.error(f"Output was NOT written: the writer could not use {output_path}")
@@ -718,14 +731,19 @@ def main():
             "compress and stay spooled; retry with `discord-attachment-compress`."
         )
         sys.exit(1)
+    # Only STATUS_FAILED: a deleted emote or an unknown sticker format answers the same
+    # on every re-run, so failing for those would be an exit nobody could clear.
+    if emote_counts[emotes_module.STATUS_FAILED]:
+        logger.error(
+            f"{emote_counts[emotes_module.STATUS_FAILED]} emote/sticker download(s) failed. "
+            "Re-run whenever suits, or point `discord-emote-download` at the log."
+        )
+        sys.exit(1)
     if any(status == "truncated" for _, _, _, status, _ in results):
         logger.error("Some channels are incomplete; re-run to finish them")
         sys.exit(1)
     if discovery_failures:
-        logger.error(
-            "Discovery was incomplete: channels or threads created since the log may be "
-            "missing. Re-run to retry."
-        )
+        logger.error("Discovery was incomplete: channels or threads created since the log may be missing. Re-run to retry.")
         sys.exit(1)
 
 

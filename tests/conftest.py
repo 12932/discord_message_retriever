@@ -19,7 +19,7 @@ import pytest
 from loguru import logger
 from PIL import Image
 
-from discord_message_retriever import attachments, retriever
+from discord_message_retriever import attachments, emotes, retriever
 
 
 @pytest.fixture(autouse=True)
@@ -88,6 +88,34 @@ def stub_download(monkeypatch):
 def threaded_pool(monkeypatch):
     """Run the attachment phase on threads so monkeypatched stubs reach the workers."""
     monkeypatch.setattr(concurrent.futures, "ProcessPoolExecutor", ThreadPoolExecutor)
+
+
+@pytest.fixture
+def stub_fetch(monkeypatch):
+    """Replace the emote/sticker CDN fetch with a canned per-URL response.
+
+    A payload may be bytes (served), an int (a status code - 404 and 415 mean "no such
+    format"), or an Exception (raised, which is a real failure). A URL absent from the
+    map answers 404, so a test only has to name what does exist - which is exactly how
+    the fallback chains want to be written.
+    """
+    calls = []
+
+    def install(payloads):
+        def fake_fetch(url, max_bytes, client=None):
+            calls.append(url)
+            payload = payloads.get(url, 404)
+            if isinstance(payload, Exception):
+                raise payload
+            if isinstance(payload, int):
+                return None, payload
+            return payload, None
+
+        monkeypatch.setattr(emotes, "_fetch", fake_fetch)
+        return calls
+
+    install.calls = calls
+    return install
 
 
 def digest_for(payload):
