@@ -125,15 +125,16 @@ def get_auth_token():
 
 def build_client(token):
     headers = {
-        "accept-encoding": "gzip, deflate",
+        # Matches what the Electron client the user-agent claims to be actually sends.
+        # The br and zstd decoders only exist because httpx is installed with the
+        # [brotli,zstd] extras - advertising an encoding whose decoder is missing makes
+        # httpx raise on the response body rather than fall back.
+        "accept-encoding": "gzip, deflate, br, zstd",
         "accept-language": "en-US",
         "authorization": token,
         "accept": "*/*",
         "authority": "discord.com",
-        "user-agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
-            "discord/1.0.9154 Chrome/124.0.6367.243 Electron/30.1.0 Safari/537.36"
-        ),
+        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) discord/0.0.402 Chrome/138.0.7204.251 Electron/37.6.0 Safari/537.36",
     }
     return httpx.Client(headers=headers, timeout=DEFAULT_TIMEOUT)
 

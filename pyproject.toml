@@ -3,12 +3,12 @@ name = "discord-message-retriever"
 version = "0.2.0"
 description = "Retrieve (download) messages from a Discord guild, channel, or DM as text or JSONL."
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.14"
 dependencies = [
     "alive-progress>=3.3.0",
     "arrow>=1.4.0",
     "emoji>=2.15.0",
-    "httpx>=0.28.1",
+    "httpx[brotli,zstd]>=0.28.1",
     "loguru>=0.7.3",
     "pillow>=11.3",
 ]
@@ -41,7 +41,7 @@ addopts = "-q -m 'not benchmark'"
 markers = ["benchmark: slow, opt-in AVIF encode timings"]
 
 [tool.ruff]
-line-length = 100
+line-length = 140
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]
