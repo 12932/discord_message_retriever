@@ -1,0 +1,8 @@
+{"type": 0, "content": "hello world", "mentions": [], "mention_roles": [], "attachments": [], "embeds": [], "timestamp": "2023-12-30T00:00:01+00:00", "edited_timestamp": null, "flags": 0, "components": [], "id": "1190444142690304001", "channel_id": "100000000000000001", "author": {"id": "200000000000000001", "username": "alice", "avatar": null, "discriminator": "0", "public_flags": 0, "global_name": "Alice"}, "pinned": false, "mention_everyone": false, "tts": false}
+this is not json
+
+[1, 2, 3]
+{"id": "5", "content": "no channel"}
+{"id": "abc", "channel_id": "100000000000000001"}
+{"type": 0, "content": "first in #random", "mentions": [], "mention_roles": [], "attachments": [], "embeds": [], "timestamp": "2023-12-30T00:00:02+00:00", "edited_timestamp": null, "flags": 0, "components": [], "id": "1190444146884608001", "channel_id": "100000000000000002", "author": {"id": "200000000000000002", "username": "bob smith", "avatar": null, "discriminator": "0", "public_flags": 0, "global_name": "Bob Smith"}, "pinned": false, "mention_everyone": false, "tts": false}
+{"type": 0, "content": "look at this <:f
