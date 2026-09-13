@@ -5,8 +5,57 @@ on:
     branches: [main, master]
   pull_request:
 
+env:
+  CGO_ENABLED: "0"
+
 jobs:
-  check:
+  go:
+    name: go (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: gofmt
+        if: runner.os != 'Windows'
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then echo "gofmt needed:"; echo "$unformatted"; exit 1; fi
+
+      - name: vet
+        run: go vet -tags=nodynamic ./...
+
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@v6
+        with:
+          version: latest
+          args: --build-tags=nodynamic
+
+      - name: test
+        run: go test -tags=nodynamic -race ./...
+
+  cross-compile:
+    name: cross-compile
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: build all targets
+        run: make cross
+
+  # The Python job stays until the Go port replaces every command (Task 17 of the port).
+  python:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

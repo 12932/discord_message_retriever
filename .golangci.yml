@@ -1,0 +1,21 @@
+version: "2"
+
+run:
+  build-tags:
+    - nodynamic
+
+linters:
+  default: standard
+  enable:
+    - errorlint
+    - gocritic
+    - misspell
+    - unconvert
+    - unparam
+  settings:
+    misspell:
+      locale: UK
+
+formatters:
+  enable:
+    - gofmt
