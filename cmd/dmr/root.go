@@ -86,38 +86,3 @@ func newDeleteCmd() *cobra.Command {
 		RunE:  stub(),
 	}
 }
-
-func newAttachmentsCmd() *cobra.Command {
-	parent := &cobra.Command{
-		Use:   "attachments",
-		Short: "Manage the content-addressed attachment store",
-		RunE:  func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
-	}
-	parent.AddCommand(
-		&cobra.Command{
-			Use:   "rescue <jobfile>",
-			Short: "Fetch attachments recorded in a .rescue.jsonl or .failed.jsonl file",
-			Args:  cobra.ExactArgs(1),
-			RunE:  stub(),
-		},
-		&cobra.Command{
-			Use:   "compress",
-			Short: "Encode spooled originals to AVIF; resumable, converges to an empty spool",
-			Args:  cobra.NoArgs,
-			RunE:  stub(),
-		},
-		&cobra.Command{
-			Use:   "reindex",
-			Short: "Add index entries for legacy <message_id>_<attachment_id> files",
-			Args:  cobra.NoArgs,
-			RunE:  stub(),
-		},
-		&cobra.Command{
-			Use:   "verify",
-			Short: "Check that the attachment index and the blob store agree",
-			Args:  cobra.NoArgs,
-			RunE:  stub(),
-		},
-	)
-	return parent
-}

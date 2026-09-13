@@ -195,8 +195,45 @@ def write_identity():
         json.dump([[k, v] for k, v in headers.items()], fh, indent=2)
 
 
+def write_attachments():
+    """The attachment sidecars in the shapes the Python tool writes them."""
+    from discord_message_retriever import attachments
+
+    out = os.path.join(ROOT, "attachments")
+    os.makedirs(out, exist_ok=True)
+    store = os.path.join(out, "store")
+    # The index: two stored records and one legacy record, as append() writes them.
+    index = attachments.AttachmentIndex(attachments.index_path(store))
+    index.append(attachments._index_record(
+        {"message_id": "1190444142690304004", "attachment_id": "300000000000000001"},
+        "3f8a91c4" + "0" * 56, ".jpg", 123456))
+    index.append(attachments._index_record(
+        {"message_id": "1190444142690304004", "attachment_id": "300000000000000002"},
+        "ab" + "1" * 62, ".mp3", 0))
+    index.append({"message_id": "1000", "attachment_id": "300000000000000003", "legacy": True, "stored_as": "1000_300000000000000003.avif"})
+    index.close()
+    # A rescue file and a failures file, one job each, as the pool writes them.
+    job = {
+        "message_id": "1190444142690304004",
+        "attachment_id": "300000000000000001",
+        "channel_id": "100000000000000002",
+        "url": "https://cdn.discordapp.com/attachments/100000000000000002/300000000000000001/IMG_0001.jpg?ex=1&is=2&hm=3",
+        "filename": "IMG_0001.jpg",
+        "size": 123456,
+        "kind": "image",
+    }
+    attachments.write_rescue_file([job], store)
+    with open(f"{store}.failed.jsonl", "w", encoding="utf-8") as fh:
+        fh.write(f"{json.dumps({**job, 'error': 'HTTPStatusError: 404'})}\n")
+        # An old-format line without channel_id, as files from before that field was recorded.
+        old = {k: v for k, v in job.items() if k != "channel_id"}
+        old["attachment_id"] = "300000000000000009"
+        fh.write(f"{json.dumps({**old, 'error': 'boom'})}\n")
+
+
 if __name__ == "__main__":
     write_logs()
     write_data_dir()
     write_identity()
+    write_attachments()
     print(f"fixtures written under {ROOT}")

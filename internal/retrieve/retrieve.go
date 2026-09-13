@@ -95,6 +95,13 @@ type Pipeline interface {
 	Drain()
 }
 
+// barReporter is implemented by pipelines that can write status into the walk's bar. A bar has
+// one text slot, so only the first pipeline in Options.Pipelines gets to write it - callers
+// put the attachment pool first, since it is the one racing expiring URLs.
+type barReporter interface {
+	ReportTo(bar *ui.Bar, advance, text bool)
+}
+
 // Options configures a run.
 type Options struct {
 	ID        string // guild, channel or DM id, already validated as digits
@@ -289,6 +296,12 @@ func fetchChannel(ctx context.Context, client *discord.Client, writer *logfile.W
 	}
 	bar := opts.Progress.Bar(total, "#"+desc.Name)
 	defer bar.Done()
+	for i, p := range opts.Pipelines {
+		if r, ok := p.(barReporter); ok {
+			r.ReportTo(bar, false, i == 0)
+			defer r.ReportTo(nil, false, true)
+		}
+	}
 
 	processed := 0
 	err = client.IterMessagePages(ctx, channelID, firstID, nil, func(page []discord.Message) error {

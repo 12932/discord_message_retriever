@@ -57,3 +57,6 @@ IMG_2668.jpg
 # Go build artefacts
 /dmr
 /dmr.exe
+
+# Test fixtures are always tracked, whatever the runtime patterns above say
+!/testdata/**

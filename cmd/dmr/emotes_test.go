@@ -59,9 +59,9 @@ const (
 
 func TestEmotesDownloadFillsTheDirectoriesAndIsIdempotent(t *testing.T) {
 	cdn := withFakeCDN(t, map[string]any{
-		emotes.EmojiCDN + "/" + emoteID + ".png":       png([]byte(pngBody)),
-		emotes.EmojiCDN + "/400000000000000001.gif":    png([]byte("GIF89a")),
-		emotes.StickerCDN + "/749054660769218631.json": png([]byte(`{"v":"5"}`)),
+		emotes.EmojiCDN + "/" + emoteID + ".png":       []byte(pngBody),
+		emotes.EmojiCDN + "/400000000000000001.gif":    []byte("GIF89a"),
+		emotes.StickerCDN + "/749054660769218631.json": []byte(`{"v":"5"}`),
 	})
 	dir := t.TempDir()
 	log := filepath.Join("..", "..", "testdata", "logs", "sample.jsonl.zst")
@@ -81,8 +81,6 @@ func TestEmotesDownloadFillsTheDirectoriesAndIsIdempotent(t *testing.T) {
 	assert.Equal(t, 3, cdn.count(), "a second run makes no CDN requests")
 	assert.Contains(t, errOut.String(), "skipped-exists=3")
 }
-
-func png(b []byte) []byte { return b }
 
 func TestEmotesDownloadExitsOneOnFailures(t *testing.T) {
 	withFakeCDN(t, map[string]any{emotes.EmojiCDN + "/" + emoteID + ".png": errors.New("boom")})

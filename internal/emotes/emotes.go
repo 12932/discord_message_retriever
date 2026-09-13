@@ -651,7 +651,7 @@ func (p *Pool) start() {
 		p.jobs = make(chan Job, p.inflight)
 		for range p.workers {
 			p.wg.Add(1)
-			go p.worker()
+			go p.worker(p.jobs)
 		}
 		slog.Info(fmt.Sprintf("Downloading emotes into %s and stickers into %s using %d download worker(s)", p.dirs[KindEmote], p.dirs[KindSticker], p.workers))
 	})
@@ -659,9 +659,9 @@ func (p *Pool) start() {
 
 // worker runs on a pool goroutine. Bookkeeping only - no logging, no bar, no file I/O beyond
 // the asset itself.
-func (p *Pool) worker() {
+func (p *Pool) worker(jobs <-chan Job) {
 	defer p.wg.Done()
-	for job := range p.jobs {
+	for job := range jobs {
 		res := DownloadAsset(p.ctx, job, p.dirs[job.Kind], p.settings, p.fetcher)
 		// Result first, slot second: outstanding work never exceeds the slot count, so the
 		// results buffer (sized to it) can never block a worker.
@@ -870,3 +870,8 @@ func (mp MessagePipeline) Submit(m discord.Message) { mp.Pool.Submit(CollectJobs
 
 // Drain implements retrieve.Pipeline.
 func (mp MessagePipeline) Drain() { mp.Pool.Drain() }
+
+// ReportTo implements the optional bar-sharing interface retrieve looks for.
+func (mp MessagePipeline) ReportTo(bar *ui.Bar, advance, text bool) {
+	mp.Pool.ReportTo(bar, advance, text)
+}

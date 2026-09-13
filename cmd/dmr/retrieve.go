@@ -11,6 +11,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/12932/discord_message_retriever/internal/attachments"
 	"github.com/12932/discord_message_retriever/internal/backoff"
 	"github.com/12932/discord_message_retriever/internal/discord"
 	"github.com/12932/discord_message_retriever/internal/emotes"
@@ -70,6 +71,7 @@ func newRetrieveCmd() *cobra.Command {
 		noCompress bool
 		excl       excludeFlags
 		emo        emoteFlags
+		att        attachmentFlags
 	)
 	cmd := &cobra.Command{
 		Use:   "retrieve <id> <guild|channel|dm>",
@@ -101,6 +103,9 @@ reads either form.`,
 			if err := emo.validate(); err != nil {
 				return exitWith(1, err)
 			}
+			if err := att.validate(); err != nil {
+				return exitWith(1, err)
+			}
 
 			client, err := connectFunc(backoff.DefaultDataDir)
 			if err != nil {
@@ -112,7 +117,14 @@ reads either form.`,
 			defer stop()
 			progress := ui.NewProgress()
 
+			// The attachment pool goes first: a bar has one text slot, and the pool racing
+			// expiring URLs is the one worth watching.
 			var pipelines []retrieve.Pipeline
+			var attachmentPool *attachments.Pool
+			if att.download {
+				attachmentPool = att.newPool(client)
+				pipelines = append(pipelines, attachments.MessagePipeline{Pool: attachmentPool})
+			}
 			var emotePool *emotes.Pool
 			if emo.enabled() {
 				emotePool = emo.newPool()
@@ -131,19 +143,45 @@ reads either form.`,
 			})
 			if err != nil {
 				progress.Stop()
+				if attachmentPool != nil {
+					attachmentPool.Abandon()
+					attachmentPool.Close()
+				}
 				if emotePool != nil {
 					emotePool.Abort()
 					emotePool.Close()
 				}
 				return exitWith(1, err)
 			}
+
 			var extras []string
-			emoteFailures := 0
+			var tail tailCounts
+			if attachmentPool != nil {
+				// The downloads have been running alongside the walk, so what is left is only
+				// the tail still in flight. On an interrupt the queued work is cancelled and
+				// everything unresolved is saved for `dmr attachments rescue`.
+				tail.downloads = finishDownloads(attachmentPool, result.Interrupted, progress)
+				if !result.Interrupted && !att.deferCompression {
+					compressed, err := runCompressPhase(ctx, att, progress)
+					if err != nil {
+						return err
+					}
+					tail.compress = compressed
+				}
+				if spooled := attachments.SpooledFiles(att.dir); len(spooled) > 0 {
+					slog.Info(fmt.Sprintf("%d downloaded attachment(s) await compression; run `dmr attachments compress` whenever convenient - the bytes are local, so there is no deadline", len(spooled)))
+				}
+				if info, err := os.Stat(att.dir); err == nil && info.IsDir() {
+					extras = append(extras, att.dir)
+				}
+			}
 			if emotePool != nil {
-				extras, emoteFailures = finishEmotes(emotePool, result.Interrupted, progress, emo.emoteDir, emo.stickerDir)
+				dirs, failed := finishEmotes(emotePool, result.Interrupted, progress, emo.emoteDir, emo.stickerDir)
+				extras = append(extras, dirs...)
+				tail.emoteFailures = failed
 			}
 			progress.Stop()
-			return finishRetrieve(result, extras, emoteFailures)
+			return finishRetrieve(result, extras, tail)
 		},
 	}
 	cmd.Flags().StringVar(&after, "after", "",
@@ -151,14 +189,22 @@ reads either form.`,
 	cmd.Flags().StringVar(&outputDir, "output-dir", retrieve.DefaultLogDir,
 		"Directory to write the log into, created if needed. Pass '' to write to the working directory.")
 	cmd.Flags().BoolVar(&noCompress, "no-compress", false, "Write plain .jsonl instead of zstd-compressed .jsonl.zst")
+	att.add(cmd)
 	emo.add(cmd)
 	excl.add(cmd)
 	return cmd
 }
 
+// tailCounts is what the background pools reported after the walk, for the exit code.
+type tailCounts struct {
+	downloads     map[attachments.Status]int
+	compress      map[attachments.Status]int
+	emoteFailures int
+}
+
 // finishRetrieve reports outputs and maps a Result onto the exit-code contract. extras are
 // further artefact paths (emote and attachment directories) to report alongside the log.
-func finishRetrieve(result retrieve.Result, extras []string, emoteFailures int) error {
+func finishRetrieve(result retrieve.Result, extras []string, tail tailCounts) error {
 	if result.WriterErr != nil {
 		return exitWith(1, fmt.Errorf("output was NOT written: the writer could not use %s: %w", result.LogPath, result.WriterErr))
 	}
@@ -170,11 +216,17 @@ func finishRetrieve(result retrieve.Result, extras []string, emoteFailures int) 
 		slog.Warn("Interrupted - output is incomplete")
 		return exitWith(exitInterrupted, nil)
 	}
+	if failed := tail.downloads[attachments.StatusFailed]; failed > 0 {
+		return exitWith(1, fmt.Errorf("%d attachment download(s) failed. Re-run soon to retry them - CDN links expire about a day after they are issued", failed))
+	}
+	if failed := tail.compress[attachments.StatusFailed]; failed > 0 {
+		return exitWith(1, fmt.Errorf("%d attachment(s) would not compress and stay spooled; retry with `dmr attachments compress` - no deadline, the bytes are local", failed))
+	}
 	// Only failures reach here. A deleted emote (unavailable) or an unrecognised sticker
 	// format would answer the same on every future run, so failing the run for them would be
 	// an exit code nobody could ever clear.
-	if emoteFailures > 0 {
-		return exitWith(1, fmt.Errorf("%d emote/sticker download(s) failed. Re-run whenever suits, or point `dmr emotes download` at the log - these URLs never expire, so nothing was lost", emoteFailures))
+	if tail.emoteFailures > 0 {
+		return exitWith(1, fmt.Errorf("%d emote/sticker download(s) failed. Re-run whenever suits, or point `dmr emotes download` at the log - these URLs never expire, so nothing was lost", tail.emoteFailures))
 	}
 	if len(result.Truncated) > 0 {
 		return exitWith(1, fmt.Errorf("output is INCOMPLETE: %d of %d channel(s) could not be read to the end: %s",
