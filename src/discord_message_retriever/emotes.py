@@ -57,9 +57,19 @@ STICKER_MEDIA = "https://media.discordapp.net/stickers"
 DEFAULT_EMOTE_DIR = "emotes"
 DEFAULT_STICKER_DIR = "stickers"
 
-# Bounded by sockets rather than cores: this waits on the network, never on a CPU.
-DEFAULT_EMOTE_WORKERS = 8
+# Bounded by sockets rather than cores: this waits on the network, never on a CPU. These
+# are tiny, edge-cached files, so the whole cost is round trips and the only way to go
+# faster is to have more in the air. 32 is the width the Rust reference settled on, and
+# its note is worth heeding - past that Discord's CDN starts dropping connections, so
+# raising this costs files rather than saving time.
+DEFAULT_EMOTE_WORKERS = 32
 DEFAULT_EMOTE_INFLIGHT = 4 * DEFAULT_EMOTE_WORKERS
+
+# How often the submit loop tallies what has come back. The standalone tool hands over
+# every asset in a single submit() call, so without this nothing would be counted until
+# finish() - leaving the progress bar frozen and its ETA meaningless while thousands of
+# downloads completed behind it.
+DRAIN_EVERY = 32
 
 CDN_TIMEOUT = httpx.Timeout(connect=5.0, read=30.0, write=30.0, pool=30.0)
 DOWNLOAD_CHUNK = 64 * 1024
@@ -492,7 +502,14 @@ class EmotePool:
         if not jobs:
             return
         self.drain_results()
-        for job in jobs:
+        for index, job in enumerate(jobs):
+            # The walk calls this once per message and drains again per page, so this
+            # only bites the standalone tool, which hands over every asset at once. One
+            # drain at the top of an 11,000-job call means nothing is tallied until
+            # finish(): the bar sits still, its rate reads an order of magnitude low, and
+            # the ETA is nonsense - while the downloads themselves run at full speed.
+            if index and not index % DRAIN_EVERY:
+                self.drain_results()
             self._submit_one(job)
 
     def _submit_one(self, job):
@@ -721,15 +738,28 @@ def add_tuning_arguments(parser):
 
 
 def add_arguments(parser):
-    """Attach the emote flags to `parser`. One flag covers emotes and stickers both."""
+    """Attach the emote flags to `parser`. One flag covers emotes and stickers both.
+
+    On by default, unlike --download-attachments, and the asymmetry is deliberate.
+    Attachments are an open-ended bet on bandwidth and disk that only the person running
+    it can size; a guild's whole emote set is a few thousand files of a few KB, fetched
+    once and skipped by an id lookup forever after. A message that is nothing but
+    `<:forsenScoots:1053336389900582952>` is unreadable without the image, so the archive
+    is incomplete without them, and the cost of collecting them is close to nothing.
+
+    Off is still one flag away, and nothing is lost by turning it off either - the URLs
+    never expire, so `discord-emote-download` can fill the gap from the log afterwards.
+    """
     parser.add_argument(
         "--download-emotes",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=True,
         help=(
-            "Also save the custom emotes and stickers the messages refer to, found in "
-            "the messages themselves rather than from the guild. Unlike attachments "
-            "there is no deadline: these CDN links are unsigned and never expire, so an "
-            "interrupt loses nothing and a re-run skips whatever is already on disk."
+            "Save the custom emotes and stickers the messages refer to, found in the "
+            "messages themselves rather than from the guild (default: on; "
+            "--no-download-emotes turns it off). Unlike attachments there is no "
+            "deadline: these CDN links are unsigned and never expire, so an interrupt "
+            "loses nothing and a re-run skips whatever is already on disk."
         ),
     )
     add_tuning_arguments(parser)

@@ -7,7 +7,7 @@ import threading
 import httpx
 import pytest
 
-from discord_message_retriever import attachments, dormancy, logfile, retriever, topup
+from discord_message_retriever import attachments, dormancy, emotes, logfile, retriever, topup
 
 from .conftest import (
     blob_for,
@@ -399,7 +399,7 @@ def test_new_channels_are_found_and_read_from_the_start(mock_api):
         return httpx.Response(200, json=[])
 
     mock_api(handler)
-    guild_id, new, failures, _ = topup.discover_new_channels(["100"])
+    guild_id, new, failures, _, _ = topup.discover_new_channels(["100"])
 
     assert guild_id == "77"
     assert new == ["555"], "only the channel missing from the log"
@@ -418,7 +418,7 @@ def test_discovery_includes_threads_the_log_has_never_seen(mock_api):
         return httpx.Response(200, json=[])
 
     mock_api(handler)
-    guild_id, new, failures, _ = topup.discover_new_channels(["100"])
+    guild_id, new, failures, _, _ = topup.discover_new_channels(["100"])
 
     assert new == ["900"], "the thread counts as new; the logged channel does not"
     assert failures == []
@@ -438,7 +438,7 @@ def test_discovery_reports_a_failed_listing_instead_of_shrugging(mock_api):
         return httpx.Response(200, json=[])
 
     mock_api(handler)
-    guild_id, new, failures, _ = topup.discover_new_channels(["100"])
+    guild_id, new, failures, _, _ = topup.discover_new_channels(["100"])
 
     assert guild_id == "77"
     assert new == []
@@ -447,7 +447,7 @@ def test_discovery_reports_a_failed_listing_instead_of_shrugging(mock_api):
 
 def test_discovery_degrades_gracefully_without_a_guild(mock_api):
     mock_api(lambda request: httpx.Response(200, json={"name": "dm"}))  # no guild_id
-    assert topup.discover_new_channels(["100"]) == (None, [], [], {})
+    assert topup.discover_new_channels(["100"]) == (None, [], [], {}, set())
 
 
 # --- end to end ----------------------------------------------------------------------
@@ -467,9 +467,22 @@ def topup_api(monkeypatch):
     monkeypatch.setattr(
         topup,
         "build_client",
-        lambda token: httpx.Client(transport=httpx.MockTransport(handler), timeout=5),
+        lambda token, data_dir=None: httpx.Client(transport=httpx.MockTransport(handler), timeout=5),
     )
     monkeypatch.setenv("DISCORD_TOKEN", "test")
+
+
+@pytest.fixture
+def topup_api_nothing_new(monkeypatch):
+    """A fake Discord holding exactly what the log already has, and nothing more."""
+
+    def handler(request):
+        url = str(request.url)
+        if "/guilds/" in url and "/channels" not in url:
+            return httpx.Response(200, json={"name": "TestGuild"})
+        return paging_handler(list(LOGGED))(request)
+
+    install_topup_client(monkeypatch, handler)
 
 
 def run_topup():
@@ -478,6 +491,31 @@ def run_topup():
     except SystemExit as exc:
         return exc.code or 0
     return 0
+
+
+def test_data_dir_is_forwarded_to_the_client_identity(monkeypatch, tmp_path):
+    """--data-dir moves the request identity and cookies too, not only the backoff and
+    schedule, so every piece of machine-local state relocates together."""
+    seen = {}
+
+    def handler(request):
+        if "/guilds/" in str(request.url) and "/channels" not in str(request.url):
+            return httpx.Response(200, json={"name": "TestGuild"})
+        return paging_handler(LOGGED)(request)
+
+    def fake_build_client(token, data_dir=None):
+        seen["data_dir"] = data_dir
+        return httpx.Client(transport=httpx.MockTransport(handler), timeout=5)
+
+    monkeypatch.setattr(topup, "build_client", fake_build_client)
+    monkeypatch.setenv("DISCORD_TOKEN", "test")
+
+    log = write_log(tmp_path, LOGGED)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["prog", str(log), "--data-dir", "custom_state"])
+
+    assert run_topup() == 0
+    assert seen["data_dir"] == "custom_state"
 
 
 def test_topup_fetches_attachments_for_the_new_messages(monkeypatch, tmp_path, stub_download, threaded_pool):
@@ -502,7 +540,7 @@ def test_topup_fetches_attachments_for_the_new_messages(monkeypatch, tmp_path, s
     monkeypatch.setattr(
         topup,
         "build_client",
-        lambda token: httpx.Client(transport=httpx.MockTransport(handler), timeout=5),
+        lambda token, data_dir=None: httpx.Client(transport=httpx.MockTransport(handler), timeout=5),
     )
     monkeypatch.setenv("DISCORD_TOKEN", "test")
 
@@ -532,10 +570,95 @@ def test_topup_without_the_flag_fetches_no_attachments(topup_api, monkeypatch, t
     assert not (tmp_path / attachments.DEFAULT_ATTACHMENT_DIR).exists()
 
 
-def test_end_to_end_writes_only_the_new_messages(topup_api, monkeypatch, tmp_path):
+# --- emotes, which a top-up collects by default ---------------------------------------
+
+EMOTE_ID = "957722431030722620"  # <:flushedbread:...>, a real id from logs/
+PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"payload"
+
+
+def emote_topup_client(monkeypatch, content):
+    """Install a fake Discord whose one new message carries `content`."""
+    live = LOGGED + [message(1100, content=content)]
+
+    def handler(request):
+        if "/guilds/" in str(request.url) and "/channels" not in str(request.url):
+            return httpx.Response(200, json={"name": "TestGuild"})
+        return paging_handler(live)(request)
+
+    install_topup_client(monkeypatch, handler)
+
+
+def test_topup_collects_emotes_with_no_flag_at_all(monkeypatch, tmp_path, stub_fetch):
+    """The default. An archive kept up to date by top-ups keeps its images too.
+
+    Without this, a log grown over a year of top-ups is a year of `<:name:id>` markup
+    with nothing to render it, and the emotes only look fine because the first retrieval
+    happened to collect them.
+    """
+    emote_topup_client(monkeypatch, f"new one <:flushedbread:{EMOTE_ID}>")
     log = write_log(tmp_path, LOGGED)
     monkeypatch.chdir(tmp_path)
+    calls = stub_fetch({f"{emotes.EMOJI_CDN}/{EMOTE_ID}.png": PNG_BYTES})
     monkeypatch.setattr("sys.argv", ["prog", str(log)])
+
+    assert run_topup() == 0
+    assert (tmp_path / emotes.DEFAULT_EMOTE_DIR / f"flushedbread_{EMOTE_ID}.png").exists()
+    assert len(calls) == 1
+
+
+def test_topup_skips_an_emote_it_already_has(monkeypatch, tmp_path, stub_fetch, captured_logs):
+    """The steady state of a repeated top-up: the same handful of emotes, every run.
+
+    Keyed on the id alone, so the file already on disk counts even though the emote has
+    been renamed since - which is the difference between one dict lookup per run and
+    re-downloading the guild's whole emote set every time.
+
+    The summary is asserted as well as the empty call list, because "no request was made"
+    on its own is also what a run that never looked would report.
+    """
+    emote_topup_client(monkeypatch, f"again <:flushedbread:{EMOTE_ID}>")
+    log = write_log(tmp_path, LOGGED)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / emotes.DEFAULT_EMOTE_DIR).mkdir()
+    (tmp_path / emotes.DEFAULT_EMOTE_DIR / f"itsoldnamewas_{EMOTE_ID}.png").write_bytes(PNG_BYTES)
+    calls = stub_fetch({f"{emotes.EMOJI_CDN}/{EMOTE_ID}.png": PNG_BYTES})
+    monkeypatch.setattr("sys.argv", ["prog", str(log)])
+
+    assert run_topup() == 0
+    assert calls == [], "an emote already on disk was downloaded again"
+    assert any(f"Emotes and stickers: {emotes.STATUS_EXISTS}=1" in line for line in captured_logs)
+
+
+def test_topup_opting_out_collects_no_emotes(monkeypatch, tmp_path, stub_fetch):
+    emote_topup_client(monkeypatch, f"new one <:flushedbread:{EMOTE_ID}>")
+    log = write_log(tmp_path, LOGGED)
+    monkeypatch.chdir(tmp_path)
+    calls = stub_fetch({f"{emotes.EMOJI_CDN}/{EMOTE_ID}.png": PNG_BYTES})
+    monkeypatch.setattr("sys.argv", ["prog", str(log), "--no-download-emotes"])
+
+    assert run_topup() == 0
+    assert calls == []
+    assert not (tmp_path / emotes.DEFAULT_EMOTE_DIR).exists()
+
+
+def test_a_topup_with_no_emotes_in_it_leaves_no_directories(topup_api, monkeypatch, tmp_path, stub_fetch):
+    """What makes the default free: nothing is created until there is something to fetch."""
+    log = write_log(tmp_path, LOGGED)
+    monkeypatch.chdir(tmp_path)
+    calls = stub_fetch({})
+    monkeypatch.setattr("sys.argv", ["prog", str(log)])
+
+    assert run_topup() == 0
+    assert calls == []
+    assert not (tmp_path / emotes.DEFAULT_EMOTE_DIR).exists()
+    assert not (tmp_path / emotes.DEFAULT_STICKER_DIR).exists()
+
+
+def test_no_append_writes_only_the_new_messages(topup_api, monkeypatch, tmp_path):
+    """--no-append: a snapshot of what is new, with the log left exactly as it was."""
+    log = write_log(tmp_path, LOGGED)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["prog", str(log), "--no-append"])
 
     assert run_topup() == 0
 
@@ -546,10 +669,15 @@ def test_end_to_end_writes_only_the_new_messages(topup_api, monkeypatch, tmp_pat
     assert log.read_text().count("\n") == 100, "the source log must be left untouched"
 
 
-def test_end_to_end_append_grows_the_original_log(topup_api, monkeypatch, tmp_path):
+def test_end_to_end_grows_the_original_log_with_no_flag_at_all(topup_api, monkeypatch, tmp_path):
+    """The default. Topping up a log means the log now holds what was topped up.
+
+    Anything else leaves the cursor where it was, so the next run re-fetches the same
+    messages into a second file, and the one after that into a third.
+    """
     log = write_log(tmp_path, LOGGED)
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr("sys.argv", ["prog", str(log), "--append"])
+    monkeypatch.setattr("sys.argv", ["prog", str(log)])
 
     assert run_topup() == 0
 
@@ -562,11 +690,48 @@ def test_appended_log_is_a_valid_input_for_a_further_topup(topup_api, monkeypatc
     """The output must be re-loadable, or top-ups could not chain."""
     log = write_log(tmp_path, LOGGED)
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr("sys.argv", ["prog", str(log), "--append"])
+    monkeypatch.setattr("sys.argv", ["prog", str(log)])
     run_topup()
 
     reloaded = logfile.load_log(log)
     assert logfile.latest_by_channel(reloaded) == {"100": 1129}
+
+
+def test_a_second_topup_run_fetches_nothing_at_all(monkeypatch, tmp_path):
+    """Why appending is the default, stated as a cost: run twice, pay once.
+
+    The cursor advanced with the first run, so the second has nothing to ask for. Without
+    appending the log would still end at 1099 and the second run would re-fetch all
+    thirty messages - the redundancy the default exists to remove.
+    """
+    live = LOGGED + [message(i) for i in range(1100, 1130)]
+    fetched = []
+
+    def handler(request):
+        url = str(request.url)
+        if "/guilds/" in url and "/channels" not in url:
+            return httpx.Response(200, json={"name": "TestGuild"})
+        if "/messages" in url and "search" not in url:
+            fetched.append(url)
+        return paging_handler(live)(request)
+
+    install_topup_client(monkeypatch, handler)
+    log = write_log(tmp_path, LOGGED)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["prog", str(log)])
+
+    assert run_topup() == 0
+    first_run_pages = len(fetched)
+    assert first_run_pages, "the first run has to have fetched something to be worth re-running"
+
+    ids_after_first = [int(json.loads(line)["id"]) for line in log.read_text().splitlines()]
+    assert ids_after_first == list(range(1000, 1130))
+
+    fetched.clear()
+    assert run_topup() == 0
+
+    assert [int(json.loads(line)["id"]) for line in log.read_text().splitlines()] == ids_after_first
+    assert not any("after=1099" in url for url in fetched), "the second run re-read what the first already logged"
 
 
 def test_append_repairs_a_log_whose_final_line_has_no_newline(topup_api, monkeypatch, tmp_path):
@@ -594,16 +759,31 @@ def test_nothing_new_leaves_no_file_behind(monkeypatch, tmp_path):
     monkeypatch.setattr(
         topup,
         "build_client",
-        lambda token: httpx.Client(transport=httpx.MockTransport(handler), timeout=5),
+        lambda token, data_dir=None: httpx.Client(transport=httpx.MockTransport(handler), timeout=5),
     )
     monkeypatch.setenv("DISCORD_TOKEN", "test")
 
     log = write_log(tmp_path, LOGGED)
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr("sys.argv", ["prog", str(log)])
+    monkeypatch.setattr("sys.argv", ["prog", str(log), "--no-append"])
 
     assert run_topup() == 0
     assert not [p for p in tmp_path.iterdir() if p.name.startswith("discord_topup_")]
+
+
+def test_nothing_new_leaves_the_log_byte_for_byte_unchanged(topup_api_nothing_new, monkeypatch, tmp_path):
+    """Appending in place must still be a no-op when there is nothing to append.
+
+    The default now writes into the caller's own archive, so "no new messages" has to
+    mean the file is not touched at all - not even a stray newline.
+    """
+    log = write_log(tmp_path, LOGGED)
+    before = log.read_bytes()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["prog", str(log)])
+
+    assert run_topup() == 0
+    assert log.read_bytes() == before
 
 
 def test_truncated_topup_exits_nonzero(monkeypatch, tmp_path):
@@ -622,7 +802,7 @@ def test_truncated_topup_exits_nonzero(monkeypatch, tmp_path):
     monkeypatch.setattr(
         topup,
         "build_client",
-        lambda token: httpx.Client(transport=httpx.MockTransport(handler), timeout=5),
+        lambda token, data_dir=None: httpx.Client(transport=httpx.MockTransport(handler), timeout=5),
     )
     monkeypatch.setenv("DISCORD_TOKEN", "test")
 
@@ -638,13 +818,17 @@ def install_topup_client(monkeypatch, handler):
     monkeypatch.setattr(
         topup,
         "build_client",
-        lambda token: httpx.Client(transport=httpx.MockTransport(handler), timeout=5),
+        lambda token, data_dir=None: httpx.Client(transport=httpx.MockTransport(handler), timeout=5),
     )
     monkeypatch.setenv("DISCORD_TOKEN", "test")
 
 
 def test_new_channels_are_topped_up_by_default(monkeypatch, tmp_path):
-    """A channel created since the log was taken is fetched with no flag at all."""
+    """A channel created since the log was taken is fetched without being asked for.
+
+    Written with --no-append so the assertion can be "exactly these ids arrived" against
+    a file holding only what this run fetched.
+    """
     live = LOGGED + [message(i, channel_id="555") for i in range(5000, 5003)]
     pager = paging_handler(live)
 
@@ -657,7 +841,7 @@ def test_new_channels_are_topped_up_by_default(monkeypatch, tmp_path):
     install_topup_client(monkeypatch, handler)
     log = write_log(tmp_path, LOGGED)
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr("sys.argv", ["prog", str(log)])
+    monkeypatch.setattr("sys.argv", ["prog", str(log), "--no-append"])
 
     assert run_topup() == 0
     produced = [p for p in (tmp_path / retriever.DEFAULT_LOG_DIR).iterdir() if p.name.startswith("discord_topup_")]
@@ -681,12 +865,95 @@ def test_new_threads_are_discovered_and_fetched(monkeypatch, tmp_path):
     install_topup_client(monkeypatch, handler)
     log = write_log(tmp_path, LOGGED)
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr("sys.argv", ["prog", str(log)])
+    monkeypatch.setattr("sys.argv", ["prog", str(log), "--no-append"])
 
     assert run_topup() == 0
     produced = [p for p in (tmp_path / retriever.DEFAULT_LOG_DIR).iterdir() if p.name.startswith("discord_topup_")]
     ids = sorted(int(json.loads(line)["id"]) for line in produced[0].read_text().splitlines())
     assert ids == list(range(7000, 7002))
+
+
+def _topup_channels_written(tmp_path):
+    """The set of channel ids in the --no-append snapshot this run produced.
+
+    An empty set when nothing was fetched: the writer opens lazily, so a run that writes
+    nothing leaves neither a file nor the logs/ directory behind.
+    """
+    log_dir = tmp_path / retriever.DEFAULT_LOG_DIR
+    if not log_dir.exists():
+        return set()
+    produced = [p for p in log_dir.iterdir() if p.name.startswith("discord_topup_")]
+    if not produced:
+        return set()
+    return {json.loads(line)["channel_id"] for line in produced[0].read_text().splitlines()}
+
+
+def test_topup_excludes_a_channel_already_in_the_log(monkeypatch, tmp_path):
+    """An --exclude-channel id in the log is dropped, not just kept out of discovery."""
+    logged = [message(i, channel_id="100") for i in range(1000, 1010)]
+    logged += [message(i, channel_id="200") for i in range(1000, 1010)]
+    live = logged + [message(2000, channel_id="100"), message(2001, channel_id="200")]
+    pager = paging_handler(live)
+
+    def handler(request):
+        if "/guilds/" in str(request.url) and "/channels" not in str(request.url):
+            return httpx.Response(200, json={"name": "TestGuild"})
+        return pager(request)
+
+    install_topup_client(monkeypatch, handler)
+    log = write_log(tmp_path, logged)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["prog", str(log), "--no-append", "--exclude-channel", "200"])
+
+    assert run_topup() == 0
+    assert _topup_channels_written(tmp_path) == {"100"}, "the excluded channel must not be topped up"
+
+
+def test_topup_excludes_a_newly_discovered_channel_by_name(monkeypatch, tmp_path):
+    """A channel the log never had, matched by name, is never discovered into the plan."""
+    live = LOGGED + [message(i, channel_id="555") for i in range(5000, 5003)]
+    pager = paging_handler(live)
+
+    def handler(request):
+        url = str(request.url)
+        # A named listing so the name pattern has something to resolve against.
+        if "/guilds/" in url and url.split("?")[0].endswith("/channels"):
+            return httpx.Response(200, json=[{"id": "100", "type": 0, "name": "general"}, {"id": "555", "type": 0, "name": "mod-log"}])
+        if "/guilds/" in url and "/channels" not in url:
+            return httpx.Response(200, json={"name": "TestGuild"})
+        return pager(request)
+
+    install_topup_client(monkeypatch, handler)
+    log = write_log(tmp_path, LOGGED)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["prog", str(log), "--no-append", "--exclude-name", "mod"])
+
+    assert run_topup() == 0
+    assert _topup_channels_written(tmp_path) == set(), "nothing new should be fetched once the mod channel is excluded"
+
+
+def test_topup_excludes_a_thread_under_an_excluded_parent(monkeypatch, tmp_path):
+    """Excluding a channel by name takes its threads (forum posts) with it."""
+    live = LOGGED + [message(i, channel_id="900") for i in range(7000, 7003)]  # thread under 555
+    pager = paging_handler(live)
+
+    def handler(request):
+        url = str(request.url)
+        if url.split("?")[0].endswith("/threads/active"):
+            return httpx.Response(200, json={"threads": [{"id": "900", "parent_id": "555", "type": 11}]})
+        if "/guilds/" in url and url.split("?")[0].endswith("/channels"):
+            return httpx.Response(200, json=[{"id": "100", "type": 0, "name": "general"}, {"id": "555", "type": 15, "name": "mod-forum"}])
+        if "/guilds/" in url and "/channels" not in url:
+            return httpx.Response(200, json={"name": "TestGuild"})
+        return pager(request)
+
+    install_topup_client(monkeypatch, handler)
+    log = write_log(tmp_path, LOGGED)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["prog", str(log), "--no-append", "--exclude-name", "mod"])
+
+    assert run_topup() == 0
+    assert "900" not in _topup_channels_written(tmp_path), "a thread under an excluded parent is skipped too"
 
 
 def test_failed_discovery_makes_the_topup_exit_nonzero(monkeypatch, tmp_path):

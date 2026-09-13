@@ -1,4 +1,5 @@
 import argparse
+import atexit
 import contextlib
 import datetime
 import json
@@ -16,21 +17,41 @@ import arrow
 import emoji
 import httpx
 from alive_progress import alive_bar
+from curl_cffi import CurlError
+from curl_cffi import requests as curl_requests
 from loguru import logger
 
 from discord_message_retriever import attachments as attachments_module
+from discord_message_retriever import client as client_module
 from discord_message_retriever import emotes as emotes_module
+from discord_message_retriever import exclude as exclude_module
+from discord_message_retriever import throttle as throttle_module
 
 # Constants
 DISCORD_API_ENDPOINT = "https://discord.com/api/v9"
 DISCORD_EPOCH = 1420070400000
+# The API's maximum, and deliberately not what a real client asks for - the web client pages
+# at 50, and at 10 on first load. This is a considered trade rather than an oversight: the
+# page size is one weak signal on a request whose TLS, HTTP/2 and header story now all check
+# out, whereas halving it would double the number of requests for the same messages, and
+# sustained request rate is the thing that actually draws rate limits. Nothing else in the
+# read path paces itself, so the volume is worth more than the fidelity here.
 MSG_LIMIT = 100
+# Same trade, same reasoning: the client pages archived threads more finely, but these walks
+# are per-channel and a smaller page size multiplies them across a whole guild.
+ARCHIVE_PAGE_LIMIT = 100
 ILLEGAL_CHARS = ["<", ">", ":", '"', "/", "\\", "|", "?", "*", "〡", "·"]
 
-# All four phases are bounded. A bare (connect, read) tuple leaves write and pool as
-# None, i.e. unlimited - which can hang a run indefinitely now that failures retry
-# instead of bailing out on the first error.
-DEFAULT_TIMEOUT = httpx.Timeout(connect=3.3, read=9.3, write=9.3, pool=9.3)
+# curl_cffi takes (connect, total) rather than httpx's four phases. Both are bounded, which
+# is the part that matters: an unbounded read can hang a run indefinitely now that failures
+# retry instead of bailing out on the first error.
+CONNECT_TIMEOUT = 3.3
+TOTAL_TIMEOUT = 30.0
+
+# The API path and the test suite raise from different libraries. Production uses curl_cffi;
+# the tests keep injecting httpx clients backed by MockTransport, because curl_cffi has no
+# equivalent and the response surface the code touches is identical across the two.
+TRANSPORT_ERRORS = (CurlError, httpx.RequestError)
 
 # Retry policy. Discord rate limits message listing aggressively, and a 429 or a
 # blip must never be mistaken for "this channel has no more messages".
@@ -103,7 +124,34 @@ MAX_FILENAME_BYTES = 255
 # so it follows wherever the tool is run from.
 DEFAULT_LOG_DIR = "logs"
 
-HTTPX_CLIENT: httpx.Client | None = None
+# Named for what it used to be. Production now puts a curl_cffi Session here, but the tests
+# still inject httpx clients backed by MockTransport, and every request site in this package
+# reaches for this one global - renaming it would touch four modules and ~20 test call sites
+# to buy nothing.
+HTTPX_CLIENT = None
+
+
+class ApiIdentity(NamedTuple):
+    """What every authenticated request needs to describe itself, resolved once per run."""
+
+    token: str
+    identity: client_module.Identity
+    super_properties: str
+
+
+# Set by build_client, beside HTTPX_CLIENT and for the same reason. Left as None when a test
+# injects a client directly, which is what makes request_headers a no-op on that path.
+API_IDENTITY: ApiIdentity | None = None
+
+# Channel id -> guild id, filled in as the run learns them, so a bare /channels/{id} request
+# can still name its guild in the Referer. Populated only where a guild id was already being
+# read off a response, so it costs no extra requests.
+CHANNEL_GUILDS: dict[str, str] = {}
+
+# Proactive per-route pacing that learns each endpoint's tolerable rate, so the search
+# endpoint stops 429ing on nearly every call. A route that never 429s stays at zero spacing,
+# so this costs the message walk nothing. One instance per process; reset between tests.
+THROTTLE = throttle_module.AdaptiveThrottle()
 
 
 class DiscordApiError(RuntimeError):
@@ -125,20 +173,63 @@ def get_auth_token():
     return token
 
 
-def build_client(token):
-    headers = {
-        # Matches what the Electron client the user-agent claims to be actually sends.
-        # The br and zstd decoders only exist because httpx is installed with the
-        # [brotli,zstd] extras - advertising an encoding whose decoder is missing makes
-        # httpx raise on the response body rather than fall back.
-        "accept-encoding": "gzip, deflate, br, zstd",
-        "accept-language": "en-US",
-        "authorization": token,
-        "accept": "*/*",
-        "authority": "discord.com",
-        "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) discord/0.0.402 Chrome/138.0.7204.251 Electron/37.6.0 Safari/537.36",
-    }
-    return httpx.Client(headers=headers, timeout=DEFAULT_TIMEOUT)
+def build_client(token, data_dir=client_module.DEFAULT_DATA_DIR):
+    """A session that looks like the client it claims to be, and remembers being it.
+
+    curl_cffi handles the parts a header dict cannot reach - a BoringSSL ClientHello, so the
+    JA3/JA4 fingerprint matches the User-Agent, and a real Chrome HTTP/2 SETTINGS frame over
+    a connection that actually negotiates h2. See client.py for what was wrong before and
+    why each piece of it mattered.
+
+    Cookies are loaded from the previous run and the installation id is persisted, so a
+    scheduled top-up presents as one long-lived installation rather than as a new device
+    every time. The build number is resolved through this same session before the token is
+    ever used: those are unauthenticated page loads, which is exactly what a browser does
+    first, and curl_cffi's navigation-shaped default headers are correct for them.
+    """
+    global API_IDENTITY
+
+    identity = client_module.Identity.load(data_dir)
+    session = curl_requests.Session(
+        impersonate=client_module.IMPERSONATE,
+        timeout=(CONNECT_TIMEOUT, TOTAL_TIMEOUT),
+        cookies=client_module.load_cookies(data_dir),
+    )
+    build_number = identity.resolve_build_number(session)
+    API_IDENTITY = ApiIdentity(token, identity, client_module.build_super_properties(build_number))
+    # Registered here rather than called from each main(): five entry points reach this
+    # function and between them they exit from a dozen places, so hanging the teardown off
+    # the one construction site is the only version that cannot be missed. Everything it
+    # writes is an optimisation, so the paths atexit does not cover cost nothing.
+    atexit.register(save_session_state, data_dir)
+    return session
+
+
+def request_headers(method, url):
+    """Per-request headers, or None when no identity was resolved.
+
+    None is the test path: a suite that injects its own client never calls build_client, and
+    both httpx and curl_cffi treat headers=None as "nothing to add".
+    """
+    if API_IDENTITY is None:
+        return None
+    return client_module.build_headers(
+        method,
+        url,
+        API_IDENTITY.token,
+        API_IDENTITY.super_properties,
+        API_IDENTITY.identity.installation_id,
+        CHANNEL_GUILDS,
+    )
+
+
+def save_session_state(data_dir=client_module.DEFAULT_DATA_DIR):
+    """Persist what should outlive the run. Safe to call when nothing was set up."""
+    if API_IDENTITY is None:
+        return
+    API_IDENTITY.identity.save()
+    if HTTPX_CLIENT is not None:
+        client_module.save_cookies(HTTPX_CLIENT, data_dir)
 
 
 def retry_delay(response, attempt):
@@ -214,16 +305,24 @@ def request_api_data(url):
     last_error = None
 
     for attempt in range(1, MAX_ATTEMPTS + 1):
+        # Proactive spacing: this route may have learned, from earlier 429s, to hold off a
+        # moment before the next request - which is what keeps the next one from 429ing.
+        THROTTLE.wait(url)
         try:
-            response = HTTPX_CLIENT.get(url)
-        except httpx.RequestError as exc:
+            response = HTTPX_CLIENT.get(url, headers=request_headers("GET", url))
+        except TRANSPORT_ERRORS as exc:
             last_error = f"transport error ({exc})"
             delay = backoff_delay(attempt)
         else:
+            # Feed the outcome back before anything else, so a 429 widens this route's
+            # spacing and a success lets it ease off - see throttle.AdaptiveThrottle.
+            THROTTLE.observe(url, response.status_code, response.headers)
             if response.status_code in ACCESS_DENIED_STATUS:
                 raise DiscordAccessError(f"HTTP {response.status_code} for {url}")
             if not is_retryable_status(response.status_code):
-                if response.is_error:
+                # Not httpx's is_error: curl_cffi spells the same question `ok`, and the
+                # comparison works on both, which matters while the tests still inject httpx.
+                if response.status_code >= 400:
                     raise DiscordApiError(f"HTTP {response.status_code} for {url}: {response.text[:200]}")
                 try:
                     return response.json()
@@ -298,14 +397,20 @@ class ThreadSummary(NamedTuple):
     # threads by definition, so a missing type is trusted; a present and wrong one is
     # not. This may only ever withhold a deferral, never a fetch.
     is_thread: bool
+    # The parent channel's id, as a string, or None when the listing omitted it. Carried
+    # so a thread can be excluded along with its parent - skip a forum channel and its
+    # posts, which *are* threads, go with it - without a second lookup.
+    parent_id: str | None = None
 
 
 def _thread_summary(thread):
     declared = thread.get("type")
+    parent = thread.get("parent_id")
     return ThreadSummary(
         thread["id"],
         _parse_snowflake(thread.get("last_message_id")),
         declared is None or declared in THREAD_TYPES,
+        str(parent) if parent is not None else None,
     )
 
 
@@ -338,7 +443,7 @@ def get_archived_threads(channel_id):
     before = None
 
     while True:
-        url = f"{DISCORD_API_ENDPOINT}/channels/{channel_id}/threads/archived/public?limit=100"
+        url = f"{DISCORD_API_ENDPOINT}/channels/{channel_id}/threads/archived/public?limit={ARCHIVE_PAGE_LIMIT}"
         if before:
             # The cursor is an ISO timestamp whose "+00:00" would decode as a space.
             url += f"&before={urllib.parse.quote(before)}"
@@ -443,7 +548,7 @@ def get_first_message_id(channel_id, after_id=None):
     minus one is a snowflake predating every message in the channel. Returns None only
     when the channel is inaccessible or genuinely empty.
     """
-    url = f"{DISCORD_API_ENDPOINT}/channels/{channel_id}/messages?limit=100"
+    url = f"{DISCORD_API_ENDPOINT}/channels/{channel_id}/messages?limit={MSG_LIMIT}"
     # Explicitly against None: zero is a legitimate cursor meaning "older than any
     # message", which is what a pre-2015 --after clamps to.
     if after_id is not None:
@@ -461,9 +566,17 @@ def get_first_message_id(channel_id, after_id=None):
     return int(messages[-1].get("id", 0)) - 1 if messages else None
 
 
+def remember_guild(channel_id, guild_id):
+    """Note which guild a channel belongs to, for the Referer on later requests about it."""
+    if channel_id and guild_id:
+        CHANNEL_GUILDS[str(channel_id)] = str(guild_id)
+
+
 def get_guild_id_from_channel_id(channel_id):
     data = get_api_data(f"{DISCORD_API_ENDPOINT}/channels/{channel_id}")
-    return data.get("guild_id") if data else None
+    guild_id = data.get("guild_id") if data else None
+    remember_guild(channel_id, guild_id)
+    return guild_id
 
 
 def get_guild_name(guild_id):
@@ -474,6 +587,24 @@ def get_guild_name(guild_id):
 def get_channel(channel_id):
     """The raw channel object, or None if it could not be fetched."""
     return get_api_data(f"{DISCORD_API_ENDPOINT}/channels/{channel_id}")
+
+
+def get_message(channel_id, message_id):
+    """One message by id, or None if it - or the channel - can no longer be read.
+
+    Exists to mint a freshly signed attachment URL when a stored one has expired: the
+    message object carries the same attachments with a newly signed `url`, since Discord
+    re-signs on every fetch. A deleted message and a channel we have lost access to look
+    the same here - both mean the attachment cannot be recovered this way - so both come
+    back as None rather than as a distinction callers have no use for.
+    """
+    try:
+        return request_api_data(f"{DISCORD_API_ENDPOINT}/channels/{channel_id}/messages/{message_id}")
+    except DiscordAccessError:
+        return None
+    except DiscordApiError as exc:
+        logger.warning(f"Could not refresh message {message_id}: {exc}")
+        return None
 
 
 class ChannelDescription(NamedTuple):
@@ -505,6 +636,7 @@ def describe_channel_object(data):
     """
     if not data:
         return ChannelDescription("Unknown Channel", 0, None, None)
+    remember_guild(data.get("id"), data.get("guild_id"))
     last_message_id = _parse_snowflake(data.get("last_message_id"))
     if data.get("type") in DM_CHANNEL_TYPES or "recipients" in data:
         # Group DMs may carry a custom name; without one, label them by their members.
@@ -928,14 +1060,23 @@ def main():
     )
     attachments_module.add_arguments(parser)
     emotes_module.add_arguments(parser)
+    exclude_module.add_arguments(parser)
 
     args = parser.parse_args()
     attachments_module.validate_arguments(args)
     emotes_module.validate_arguments(args)
 
+    # Every Discord id is a snowflake - all digits. Catching a typo here turns an ugly
+    # int() traceback deep in the message walk into one clear line before any request.
+    channel_or_guild_id = args.id.strip()
+    if not channel_or_guild_id.isdigit():
+        logger.error(f"{args.id!r} is not a valid Discord id; ids are all digits, e.g. 600000000000000010")
+        sys.exit(1)
+
+    channel_filter = exclude_module.from_args(args)
+
     HTTPX_CLIENT = build_client(get_auth_token())
 
-    channel_or_guild_id = args.id
     is_json_format = args.format == "json"
     id_type = args.id_type
 
@@ -965,9 +1106,20 @@ def main():
                 "writing nothing and claiming success."
             )
             sys.exit(1)
+        # Drop excluded channels before anything is fetched: their threads are never
+        # listed (one request each saved) and their messages never walked. Name patterns
+        # are resolved to ids here, against the listing, so the thread filter below is a
+        # pure id check.
+        excluded_ids, matched = channel_filter.resolve(guild_channels)
+        exclude_module.report(matched, excluded_ids)
+        guild_channels = [c for c in guild_channels if str(c.get("id")) not in excluded_ids]
         channel_ids = message_channel_ids(guild_channels)
         logger.info("Listing threads (active plus archived, one request per channel)...")
         threads, thread_failures = collect_threads(channel_or_guild_id, guild_channels)
+        # A thread under an excluded parent is dropped too - a skipped forum channel takes
+        # its posts with it - and the guild-wide active listing can surface such a thread
+        # even though its parent was never passed to collect_threads.
+        threads, _ = exclude_module.filter_threads(threads, excluded_ids)
         if threads:
             logger.info(f"Found {len(threads)} thread(s) to archive")
         channel_ids += [t.id for t in threads]
@@ -1008,6 +1160,11 @@ def main():
     # Emotes and stickers ride along with the walk for tidiness rather than urgency: their
     # CDN links carry no signature and never expire, so an interrupt here loses nothing
     # and `discord-emote-download` can always redo the work from the log afterwards.
+    #
+    # On unless --no-download-emotes says otherwise, unlike the attachment pool above.
+    # The pool costs nothing until it is handed an emote it does not already have, so a
+    # run of a guild with no custom emotes never creates a directory, a client or a
+    # thread - which is what makes defaulting this on free rather than presumptuous.
     emote_pipeline = None
     if args.download_emotes:
         emote_pipeline = emotes_module.EmotePool(

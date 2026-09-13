@@ -20,7 +20,6 @@ import sys
 import time
 from collections import Counter
 
-import httpx
 from alive_progress import alive_bar
 from loguru import logger
 
@@ -29,11 +28,13 @@ from discord_message_retriever.logfile import iter_log
 from discord_message_retriever.retriever import (
     DISCORD_API_ENDPOINT,
     MAX_ATTEMPTS,
+    TRANSPORT_ERRORS,
     DiscordAccessError,
     backoff_delay,
     build_client,
     get_auth_token,
     is_retryable_status,
+    request_headers,
     retry_delay,
 )
 
@@ -75,8 +76,10 @@ def delete_message(channel_id, message_id):
 
     for attempt in range(1, MAX_ATTEMPTS + 1):
         try:
-            response = retriever.HTTPX_CLIENT.delete(url)
-        except httpx.RequestError as exc:
+            # DELETE, unlike the read path's GET, carries an Origin - the Fetch spec omits it
+            # only for GET and HEAD, so a browser deleting a message always sends one.
+            response = retriever.HTTPX_CLIENT.delete(url, headers=request_headers("DELETE", url))
+        except TRANSPORT_ERRORS as exc:
             last_error = f"transport error ({exc})"
             delay = backoff_delay(attempt)
         else:
@@ -87,7 +90,8 @@ def delete_message(channel_id, message_id):
             if response.status_code == 403:
                 return STATUS_NO_ACCESS, "HTTP 403", rate_limit_hits
             if not is_retryable_status(response.status_code):
-                if response.is_error:
+                # Not httpx's is_error; see the same comment in retriever.request_api_data.
+                if response.status_code >= 400:
                     detail = f"HTTP {response.status_code}: {response.text[:120]}"
                     return STATUS_FAILED, detail, rate_limit_hits
                 return STATUS_DELETED, "", rate_limit_hits

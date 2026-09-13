@@ -4,7 +4,12 @@ Points at a JSONL log, works out the newest message already recorded for each ch
 and retrieves only what has appeared since. The log is its own state file: there is no
 sidecar cursor to drift out of sync with what is actually on disk.
 
-Writes a new dated file by default rather than mutating the log you pointed at.
+Grows that log in place, which is what makes "the log is its own state file" true: the
+cursor only advances if the new messages land where the next run will read them. The
+alternative, a separate dated file, is a snapshot rather than an archive - it records the
+channels that had something new and says nothing at all about the ones that did not, so
+topping up from it in turn would re-read every quiet channel from its creation. That is
+`--no-append`, for when a snapshot is genuinely what you want.
 """
 
 import argparse
@@ -21,6 +26,7 @@ from loguru import logger
 
 from discord_message_retriever import attachments as attachments_module
 from discord_message_retriever import emotes as emotes_module
+from discord_message_retriever import exclude as exclude_module
 from discord_message_retriever import retriever
 from discord_message_retriever.backoff import DEFAULT_DATA_DIR, AccessBackoff, format_delay
 from discord_message_retriever.dormancy import ThreadSchedule
@@ -56,6 +62,10 @@ class Discovery(NamedTuple):
     failures: list
     # Thread id -> newest message Discord reports for it (None when it did not say).
     threads: dict
+    # Ids the exclusion filter resolved against the guild listing - the literal ones plus
+    # every channel a name pattern matched, and every thread under an excluded parent. The
+    # caller uses it to drop matching channels already in the log, not only new ones.
+    excluded: set = frozenset()
 
 
 class Deferral(NamedTuple):
@@ -107,8 +117,8 @@ def topup_channel(channel_id, after_id, bar=None, pipeline=None, emote_pipeline=
     channel has NOT been brought up to date, and the caller must say so.
 
     `pipeline` is a DownloadPool when attachments are wanted; their signed URLs are
-    spent in the background as each page arrives, which matters doubly here - in
-    --append mode the cursor moves past these messages for good.
+    spent in the background as each page arrives, which matters doubly here - appending
+    is the default, so the cursor moves past these messages for good.
 
     `emote_pipeline` is an EmotePool when emotes and stickers are wanted, and carries
     none of that urgency: those URLs never expire, and the log itself is a permanent
@@ -337,7 +347,7 @@ def _guild_probe_order(known_channel_ids, backoff):
     return due + deferred
 
 
-def discover_new_channels(known_channel_ids, backoff=None):
+def discover_new_channels(known_channel_ids, backoff=None, channel_filter=None):
     """Channel and thread ids in the guild that the log does not cover yet.
 
     The guild is inferred from a channel already in the log, so no extra argument is
@@ -355,11 +365,18 @@ def discover_new_channels(known_channel_ids, backoff=None):
     both taken from listings that were being walked anyway. It is empty whenever
     discovery could not run, which is what makes "check everything" the fallback.
 
+    `channel_filter` skips excluded channels: this is where a name pattern is resolved to
+    ids, against the guild listing, and excluded channels are dropped from discovery, have
+    their threads left unlisted, and are collected into `Discovery.excluded` so the caller
+    can also drop them from the log's existing targets. Excluding names needs this listing,
+    so a run that cannot read it falls back to literal ids alone.
+
     Only one channel needs to answer for the guild to be known, so `backoff` is used to
     put the ones that have been answering first. A log whose first few channels have
     since been hidden would otherwise pay for them here on every run, having just been
     excused from paying for them in plan_targets.
     """
+    channel_filter = channel_filter or exclude_module.ChannelFilter()
     for channel_id in _guild_probe_order(known_channel_ids, backoff):
         guild_id = get_guild_id_from_channel_id(channel_id)
         if not guild_id:
@@ -370,7 +387,6 @@ def discover_new_channels(known_channel_ids, backoff=None):
         candidates = []
         try:
             channels = get_guild_channels(guild_id)
-            candidates.extend(message_channel_ids(channels))
         except DiscordAccessError as exc:
             # Lost access to the guild itself; its channels will all read as
             # no-access anyway, so this downgrades rather than fails the run.
@@ -379,6 +395,14 @@ def discover_new_channels(known_channel_ids, backoff=None):
         except DiscordApiError as exc:
             failures.append(f"channel listing for guild {guild_id}: {exc}")
             channels = []
+
+        # Names resolve to ids here, once, against the listing; every check after this is
+        # an id test. A channel dropped here is never counted as new, never has its threads
+        # listed, and lands in `excluded` so its counterpart already in the log goes too.
+        excluded, matched = channel_filter.resolve(channels)
+        exclude_module.report(matched, excluded)
+        channels = [c for c in channels if str(c.get("id")) not in excluded]
+        candidates.extend(message_channel_ids(channels))
 
         # One archived-thread listing per channel, so the channels already known to
         # refuse us are dropped first. Their threads are unreadable too, and this is the
@@ -391,15 +415,20 @@ def discover_new_channels(known_channel_ids, backoff=None):
                 logger.info(f"Not listing threads for {len(channels) - len(listable)} channel(s) under access backoff")
 
         threads, thread_failures = collect_threads(guild_id, listable)
+        # A thread under an excluded parent is dropped and its id added to `excluded`, so a
+        # forum channel's posts follow it out whether they were new or already in the log.
+        threads, dropped = exclude_module.filter_threads(threads, excluded)
+        excluded = excluded | set(dropped)
         candidates.extend(t.id for t in threads)
         failures.extend(thread_failures)
 
         known = set(known_channel_ids)
         new = [cid for cid in dict.fromkeys(candidates) if cid not in known]
-        return Discovery(guild_id, new, failures, {t.id: t.last_message_id for t in threads if t.is_thread})
+        return Discovery(guild_id, new, failures, {t.id: t.last_message_id for t in threads if t.is_thread}, excluded)
 
     logger.warning("Could not determine a guild from the log; topping up only what it covers")
-    return Discovery(None, [], [], {})
+    # No listing was read, so no name could be resolved; literal ids still apply in main.
+    return Discovery(None, [], [], {}, set(channel_filter.ids))
 
 
 def soonest_wait(deferrals):
@@ -488,7 +517,7 @@ def build_summary(results, total_new, output_path, deferred=(), appending=False)
     if total_new:
         out.append(f"  Written to: {output_path}")
     elif appending:
-        # In --append mode the "file" is the caller's own log, which very much exists.
+        # When appending, the "file" is the caller's own log, which very much exists.
         out.append("  Nothing new; the log is unchanged")
     else:
         out.append("  Nothing new; no file written")
@@ -498,11 +527,17 @@ def build_summary(results, total_new, output_path, deferred=(), appending=False)
 
 def main():
     parser = argparse.ArgumentParser(description="Fetch Discord messages posted since an existing JSONL log was taken.")
-    parser.add_argument("logfile", help="Existing .jsonl log to top up from (uncompressed)")
+    parser.add_argument("logfile", help="Existing .jsonl log to top up from, and to grow in place (uncompressed)")
     parser.add_argument(
         "--append",
-        action="store_true",
-        help="Append into the log instead of writing a new dated file",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Append into the log rather than writing a separate dated file (default: "
+            "on). --no-append gives a one-shot snapshot of what is new, leaving the log "
+            "untouched - but that snapshot cannot be topped up from in turn, because it "
+            "holds no record of the channels that had nothing new."
+        ),
     )
     parser.add_argument(
         "--recheck-all",
@@ -526,17 +561,24 @@ def main():
         "--data-dir",
         default=DEFAULT_DATA_DIR,
         help=(
-            f"Where the access backoff and the thread re-check schedule are remembered "
-            f"(default: {DEFAULT_DATA_DIR}). Safe to delete; costs one slow run."
+            f"Where the machine-local state lives - the request identity and cookies, the "
+            f"access backoff, and the thread re-check schedule (default: {DEFAULT_DATA_DIR}). "
+            f"Safe to delete; costs one slow run."
         ),
     )
     attachments_module.add_arguments(parser)
     emotes_module.add_arguments(parser)
+    exclude_module.add_arguments(parser)
     args = parser.parse_args()
     attachments_module.validate_arguments(args)
     emotes_module.validate_arguments(args)
 
-    retriever.HTTPX_CLIENT = build_client(get_auth_token())
+    channel_filter = exclude_module.from_args(args)
+
+    # --data-dir moves every piece of machine-local state together: the identity and
+    # cookies persisted by build_client alongside the access backoff and thread schedule
+    # below, rather than leaving those two in the default .data while the rest relocates.
+    retriever.HTTPX_CLIENT = build_client(get_auth_token(), args.data_dir)
 
     # What we learned last time about which channels refuse us, and when we last looked
     # at each thread. Both optimisations, never sources of truth: losing either costs a
@@ -556,8 +598,21 @@ def main():
     # from one that predates the log and has simply never had anything recorded.
     log_high_water = max(latest.values(), default=0)
 
-    discovery = discover_new_channels(list(latest), backoff)
+    discovery = discover_new_channels(list(latest), backoff, channel_filter)
     guild_id, discovery_failures = discovery.guild_id, discovery.failures
+
+    # Drop excluded channels that are already in the log. Discovery kept them out of
+    # new_ids; this takes out their counterparts the log already holds, so an excluded
+    # channel is skipped whether it is new or long-standing. The literal ids are dropped
+    # even when discovery could not read the listing to resolve names.
+    excluded = set(channel_filter.ids) | discovery.excluded
+    if excluded:
+        dropped = [cid for cid in targets if cid in excluded]
+        for cid in dropped:
+            del targets[cid]
+        if dropped:
+            logger.info(f"Skipping {len(dropped)} excluded channel(s)/thread(s) already in the log")
+
     for channel_id in discovery.new_ids:
         # A channel or thread the log never saw is read from its own creation, which
         # the id itself encodes.
@@ -572,6 +627,12 @@ def main():
 
     guild_name = get_guild_name(guild_id) if guild_id else "topup"
     if args.append:
+        # The default, because the log being its own state file only works if the state
+        # actually advances. A separate file holds the new messages and nothing else, so
+        # the channels that were quiet this run leave no trace in it at all - and the
+        # next top-up, pointed at that file, would read every one of them as a channel it
+        # has never seen and fetch its whole history from creation. Appending is what
+        # keeps a chain of top-ups a chain rather than a pile to merge by hand.
         output_path = args.logfile
         # An interrupted earlier run can leave the final line unterminated; appending
         # straight onto it would glue the first new message to the fragment and lose both.
@@ -589,7 +650,11 @@ def main():
         pipeline = attachments_module.DownloadPool(args.attachment_dir, attachments_module.settings_from_args(args))
 
     # Unlike the attachment pipeline above, this one is under no time pressure at all -
-    # see topup_channel.
+    # see topup_channel - and it is on by default. A top-up is the case that most wants
+    # it: it sees only the handful of messages posted since last time, so the emotes in
+    # them are nearly all already on disk from earlier runs and answered by one dict
+    # lookup each, and the few genuinely new ones are exactly what a growing archive
+    # would otherwise be quietly missing.
     emote_pipeline = None
     if args.download_emotes:
         emote_pipeline = emotes_module.EmotePool(
@@ -654,8 +719,8 @@ def main():
     print("\n".join(build_summary(results, total_new, output_path, deferred, appending=args.append)))
 
     # The downloads ran alongside the fetch; only the in-flight tail is left. On an
-    # interrupt the unresolved jobs are saved instead of dropped - in --append mode the
-    # cursor has already moved past their messages, so no later top-up will ever see
+    # interrupt the unresolved jobs are saved instead of dropped - the log has already
+    # taken their messages and the cursor with them, so no later top-up will ever see
     # these URLs again, and dropping them here would lose the attachments for good.
     download_counts = Counter()
     compress_counts = Counter()

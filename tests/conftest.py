@@ -19,7 +19,7 @@ import pytest
 from loguru import logger
 from PIL import Image
 
-from discord_message_retriever import attachments, emotes, retriever
+from discord_message_retriever import attachments, emotes, retriever, throttle
 
 
 @pytest.fixture(autouse=True)
@@ -30,11 +30,25 @@ def instant_retries(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_ambient_discord_token(monkeypatch):
+    """Tests must never depend on, or accidentally exercise, a real DISCORD_TOKEN.
+
+    Cleared unconditionally so a developer's shell exporting one for real runs of this
+    tool cannot turn a unit test into a live network call. A test that wants the token
+    path sets it back explicitly with monkeypatch.setenv, after this fixture runs.
+    """
+    monkeypatch.delenv("DISCORD_TOKEN", raising=False)
+
+
+@pytest.fixture(autouse=True)
 def fresh_module_state(monkeypatch):
     """Reset the module-level globals so tests cannot leak into one another."""
     monkeypatch.setattr(retriever, "write_queue", queue.Queue())
     monkeypatch.setattr(retriever, "all_lines", [])
     monkeypatch.setattr(retriever, "writer_failed", threading.Event())
+    # A fresh throttle per test, and one that never actually sleeps: it still learns from
+    # 429s so the request path is exercised, but the suite does not wait out real spacing.
+    monkeypatch.setattr(retriever, "THROTTLE", throttle.AdaptiveThrottle(sleep=lambda _seconds: None))
 
 
 @pytest.fixture

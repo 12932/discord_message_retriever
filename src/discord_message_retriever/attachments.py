@@ -51,6 +51,7 @@ import io
 import json
 import os
 import queue
+import re
 import shutil
 import signal
 import subprocess
@@ -85,6 +86,16 @@ DEFAULT_MAX_BYTES = 50 * 1024 * 1024
 # threads and the compress subprocesses work without any shared session state.
 CDN_TIMEOUT = httpx.Timeout(connect=5.0, read=30.0, write=30.0, pool=30.0)
 DOWNLOAD_CHUNK = 64 * 1024
+
+# How many attempts one CDN fetch gets before it is recorded as failed. A multi-day run
+# sees the occasional transport-level blip - a DNS lookup that briefly fails, a reset
+# connection - that a moment's wait recovers; giving up after a single attempt turned
+# every one of those into a permanently lost attachment. Kept small and fast: this is for
+# absorbing a sub-second hiccup, not for waiting out a real outage - that is what the
+# refresh-and-retry in DownloadPool._tally is for, once these are exhausted.
+DOWNLOAD_MAX_ATTEMPTS = 3
+DOWNLOAD_RETRY_BASE = 1.0
+DOWNLOAD_RETRY_CAP = 8.0
 
 # Downloads are I/O, not CPU, so this is a socket count rather than a core count. Eight
 # concurrent fetches drain far faster than the rate-limited message walk produces work,
@@ -213,6 +224,7 @@ def collect_jobs(message):
     message_id = message.get("id")
     if not message_id:
         return jobs
+    channel_id = message.get("channel_id")
 
     for attachment in message.get("attachments") or []:
         url = attachment.get("url")
@@ -223,6 +235,7 @@ def collect_jobs(message):
             {
                 "message_id": str(message_id),
                 "attachment_id": str(attachment_id),
+                "channel_id": str(channel_id) if channel_id else "",
                 "url": url,
                 "filename": attachment.get("filename") or "",
                 "size": attachment.get("size") or 0,
@@ -230,6 +243,55 @@ def collect_jobs(message):
             }
         )
     return jobs
+
+
+_ATTACHMENT_URL_CHANNEL = re.compile(r"/attachments/(\d+)/\d+/")
+
+
+def channel_id_from_url(url):
+    """The channel id embedded in a Discord CDN attachment URL, or None.
+
+    The path is `.../attachments/{channel_id}/{attachment_id}/{filename}` and never
+    expires - only the `ex`/`is`/`hm` signature in the query string does - so this still
+    works on a URL whose signature is long dead. It exists for jobs saved before
+    `collect_jobs` started recording `channel_id` directly: an old `.failed.jsonl` or
+    `.rescue.jsonl` file has no such field, only the URL it was found in.
+    """
+    match = _ATTACHMENT_URL_CHANNEL.search(url or "")
+    return match.group(1) if match else None
+
+
+def refresh_job_url(job, fetch_message):
+    """Ask Discord for a live copy of `job`'s message and pull a freshly signed URL from it.
+
+    Returns an updated job, or None if the attachment cannot be recovered this way - the
+    message was deleted, the channel is no longer readable, or the attachment itself is
+    gone from the message (an edit can drop one, though not the case that motivated this:
+    a signed URL simply outliving the ~24h Discord gives it before the run that could have
+    used it ever got to it).
+
+    `fetch_message(channel_id, message_id)` is injected rather than imported: this module
+    has no Discord client of its own, and the common case - a job whose stored URL is
+    still valid - never needs one.
+    """
+    tag = f"Attachment {job['attachment_id']} ({job.get('filename') or 'unnamed'})"
+    channel_id = job.get("channel_id") or channel_id_from_url(job.get("url"))
+    if not channel_id:
+        logger.warning(f"{tag}: no channel id on the job or embedded in its URL - cannot ask Discord to refresh it")
+        return None
+    message = fetch_message(channel_id, job["message_id"])
+    if not message:
+        logger.info(f"{tag}: message {job['message_id']} could not be refetched - deleted, or the channel is no longer readable")
+        return None
+    for attachment in message.get("attachments") or []:
+        if str(attachment.get("id")) == job["attachment_id"]:
+            fresh_url = attachment.get("url")
+            if not fresh_url:
+                logger.warning(f"{tag}: message {job['message_id']} refetched fine but its own attachment record has no url")
+                return None
+            return {**job, "channel_id": channel_id, "url": fresh_url}
+    logger.info(f"{tag}: message {job['message_id']} refetched fine, but no longer carries this attachment (likely edited)")
+    return None
 
 
 def verbatim_extension(filename):
@@ -491,18 +553,29 @@ def _download(url, max_bytes):
 
     Returns the bytes, or None if the response ran past the cap - streaming means an
     oversized attachment is abandoned partway rather than fully transferred first.
+
+    Retries a transport-level failure - a dropped connection, a DNS lookup that briefly
+    fails - a few times with a short backoff before giving up. An HTTP error status (a
+    dead or invalid signed URL, most often) is not retried here: hitting the same URL
+    again cannot fix that, only a freshly signed one can.
     """
-    buffer = io.BytesIO()
-    with (
-        httpx.Client(timeout=CDN_TIMEOUT, follow_redirects=True) as client,
-        client.stream("GET", url) as response,
-    ):
-        response.raise_for_status()
-        for chunk in response.iter_bytes(DOWNLOAD_CHUNK):
-            buffer.write(chunk)
-            if buffer.tell() > max_bytes:
-                return None
-    return buffer.getvalue()
+    for attempt in range(1, DOWNLOAD_MAX_ATTEMPTS + 1):
+        buffer = io.BytesIO()
+        try:
+            with (
+                httpx.Client(timeout=CDN_TIMEOUT, follow_redirects=True) as client,
+                client.stream("GET", url) as response,
+            ):
+                response.raise_for_status()
+                for chunk in response.iter_bytes(DOWNLOAD_CHUNK):
+                    buffer.write(chunk)
+                    if buffer.tell() > max_bytes:
+                        return None
+            return buffer.getvalue()
+        except httpx.TransportError:
+            if attempt == DOWNLOAD_MAX_ATTEMPTS:
+                raise
+            time.sleep(min(DOWNLOAD_RETRY_BASE * 2 ** (attempt - 1), DOWNLOAD_RETRY_CAP))
 
 
 def _first_frame_png(source, stdin_bytes=None):
@@ -787,11 +860,16 @@ class DownloadPool:
     garble the live bar.
     """
 
-    def __init__(self, outdir, settings, workers=None, max_inflight=None):
+    def __init__(self, outdir, settings, workers=None, max_inflight=None, fetch_message=None):
         self._outdir = os.path.normpath(outdir)
         self._settings = settings
         self._workers = workers or DEFAULT_DOWNLOAD_WORKERS
         self._slots = threading.BoundedSemaphore(max_inflight or DEFAULT_DOWNLOAD_INFLIGHT)
+        # channel_id, message_id -> message, or None. Optional: without it a failed job is
+        # just recorded as failed, exactly as before. See _tally for why refreshing runs
+        # here on the caller's thread rather than on a pool thread.
+        self._fetch_message = fetch_message
+        self._refresh_attempted = set()  # (message_id, attachment_id) already given its one retry
         self._pool = None
         self._closed = False
         self._warned_ffmpeg = False
@@ -927,6 +1005,10 @@ class DownloadPool:
 
     def _tally(self, result):
         job, status, detail, record = result
+        if status == STATUS_FAILED and self._fetch_message is not None and self._try_refresh(job, detail):
+            # Handed back to the pool under a fresh URL; its real outcome is a separate
+            # result still to come, so nothing here - count, log, bar - happens twice.
+            return
         self.counts[status] += 1
         if status == STATUS_FAILED:
             self._record_failure(job, detail)
@@ -940,6 +1022,41 @@ class DownloadPool:
             if self._bar_advance:
                 self._bar()
             self._bar.text = f"att: {sum(self.counts.values()):,} fetched, {len(self._pending)} in flight"
+
+    def _try_refresh(self, job, detail):
+        """On a failed download, try once for a freshly signed URL and retry with it.
+
+        Runs here, on the caller's thread, never on a pool thread: refreshing calls into
+        the retriever's shared session, which concurrent pool threads would not be safe to
+        share - drain_results is the one place this class promises is single-threaded.
+
+        Skipped once the pool is closing: abandon() must stay fast, and a job resubmitted
+        this late would only be cancelled and end up in the rescue file anyway - which is
+        exactly where an unrefreshed job that fails for the same reason ends up too, so
+        nothing is lost by skipping. Also skipped on a job's second failure - one refresh
+        attempt per attachment, so a URL that is genuinely bad cannot loop forever.
+
+        Returns True if the job was handed back to the pool - the caller must not tally
+        this result any further, a second outcome for it is coming - or False if the
+        failure should be recorded as usual.
+        """
+        if self._closed:
+            return False
+        key = (job["message_id"], job["attachment_id"])
+        if key in self._refresh_attempted:
+            return False
+        self._refresh_attempted.add(key)
+        refreshed = refresh_job_url(job, self._fetch_message)
+        if refreshed is None:
+            return False
+        logger.info(f"Attachment {job['attachment_id']} ({job['filename']}): refreshed URL after '{detail}', retrying")
+        try:
+            self._submit_one(refreshed)
+        except BaseException:
+            with self._lock:
+                self._orphaned.append(refreshed)
+            raise
+        return True
 
     def _record_failure(self, job, detail):
         """Append one failure, flushed immediately - a multi-day run must not buffer these."""
@@ -1222,7 +1339,7 @@ def _remove_spool_dir_if_empty(outdir):
 # --- whole-list orchestration (the rescue tool's shape) -------------------------------
 
 
-def run_attachment_phase(jobs, outdir, settings, compress=True):
+def run_attachment_phase(jobs, outdir, settings, compress=True, fetch_message=None):
     """Download every job, then compress what was spooled. Returns a merged Counter.
 
     Kept for discord-attachment-rescue, which genuinely has the whole list up front and
@@ -1233,7 +1350,7 @@ def run_attachment_phase(jobs, outdir, settings, compress=True):
     if not jobs:
         return merged
 
-    pool = DownloadPool(outdir, settings)
+    pool = DownloadPool(outdir, settings, fetch_message=fetch_message)
     try:
         with (
             alive_bar(total=len(jobs), title="Downloading") as bar,
@@ -1444,6 +1561,7 @@ def load_jobs(path):
                 {
                     "message_id": str(record["message_id"]),
                     "attachment_id": str(record["attachment_id"]),
+                    "channel_id": str(record["channel_id"]) if record.get("channel_id") else "",
                     "url": record["url"],
                     "filename": record.get("filename") or "",
                     "size": record.get("size") or 0,
@@ -1459,13 +1577,40 @@ def load_jobs(path):
 # --- CLI entry points -----------------------------------------------------------------
 
 
+def _build_fetch_message():
+    """A `channel_id, message_id -> message` callable for the rescue tool, or None.
+
+    Imported lazily rather than at module scope: retriever.py imports this module at load
+    time, so importing it back here at the top would be circular. By the time this runs -
+    inside main(), the CLI entry point - both modules have already finished loading, so
+    the import resolves immediately with no cycle.
+
+    A stored URL is usually still good - Discord signs one for close to 24 hours, and
+    most rescues run well within that - so the common case never touches the network here
+    at all; without a token, only a job whose link has already died gives up refreshable.
+    """
+    token = os.environ.get("DISCORD_TOKEN")
+    if not token:
+        logger.warning(
+            "No DISCORD_TOKEN set - a job whose link has already expired cannot be "
+            "refreshed via the Discord API, only recorded as failed again."
+        )
+        return None
+
+    from discord_message_retriever import retriever as retriever_module
+
+    retriever_module.HTTPX_CLIENT = retriever_module.build_client(token)
+    return retriever_module.get_message
+
+
 def main():
     """Entry point for discord-attachment-rescue: fetch jobs saved by an earlier run."""
     parser = argparse.ArgumentParser(
         description=(
             "Fetch attachment jobs saved by an interrupted run (attachments.rescue.jsonl) "
             "or recorded as failures (attachments.failed.jsonl), while their CDN links are "
-            "still valid. Needs no Discord token: the URLs are self-authorising."
+            "still valid. Needs no Discord token when every link still is; set DISCORD_TOKEN "
+            "to also refresh links that have already expired via the Discord API."
         )
     )
     parser.add_argument("jobfile", help="A .rescue.jsonl or .failed.jsonl file from an earlier run")
@@ -1484,6 +1629,7 @@ def main():
             args.attachment_dir,
             settings_from_args(args),
             compress=not args.defer_compression,
+            fetch_message=_build_fetch_message(),
         )
     except KeyboardInterrupt:
         logger.warning("Interrupted - re-run to continue; finished files are skipped")

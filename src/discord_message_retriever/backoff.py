@@ -169,7 +169,10 @@ class AccessBackoff:
         entry = self._entries.get(str(channel_id))
         if not entry:
             return None
-        return entry["next_due"] - (now if now is not None else time.time())
+        # .get, not ["next_due"]: load() only checks `failures` is an int, so a truncated
+        # or hand-edited entry can reach here without one - and this module's whole promise
+        # is that a damaged state file costs a slow run, never a crashed one.
+        return entry.get("next_due", 0) - (now if now is not None else time.time())
 
     def failures(self, channel_id):
         """How many consecutive refusals `channel_id` has recorded."""

@@ -71,6 +71,61 @@ def fetch_and_settle(single, outdir, settings, payload=None):
     return status, detail
 
 
+class _FlakyResponse:
+    """A canned httpx response: streams `body`, or raises `status_error` first if given."""
+
+    def __init__(self, body=b"", status_error=None):
+        self._body = body
+        self._status_error = status_error
+
+    def raise_for_status(self):
+        if self._status_error:
+            raise self._status_error
+
+    def iter_bytes(self, chunk_size):
+        yield self._body
+
+
+class _FlakyStream:
+    def __init__(self, outcomes):
+        self._outcomes = outcomes
+
+    def __enter__(self):
+        outcome = self._outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    def __exit__(self, *exc_info):
+        return False
+
+
+class _FlakyClient:
+    def __init__(self, outcomes):
+        self._outcomes = outcomes
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return False
+
+    def stream(self, method, url):
+        return _FlakyStream(self._outcomes)
+
+
+def install_flaky_transport(monkeypatch, outcomes):
+    """Make `_download`'s own httpx.Client hand back canned outcomes, one per attempt.
+
+    _download builds a fresh client per attempt (real httpx has no notion of "retry a
+    stream"), so this stands in for that: one entry of `outcomes` - a _FlakyResponse or an
+    exception instance to raise as the connection attempt itself - is consumed per call.
+    Also stubs out the sleep between attempts so the retry tests run instantly.
+    """
+    monkeypatch.setattr(attachments.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(attachments.httpx, "Client", lambda **kwargs: _FlakyClient(outcomes))
+
+
 @pytest.fixture
 def settings():
     # speed 10 keeps the encoder honest but fast; the defaults are exercised by the
@@ -148,6 +203,73 @@ def test_collect_jobs_skips_attachments_missing_url_or_id():
 def test_collect_jobs_handles_message_without_attachments():
     assert attachments.collect_jobs({"id": "1"}) == []
     assert attachments.collect_jobs({"id": "1", "attachments": None}) == []
+
+
+def test_collect_jobs_records_the_channel_id():
+    message = {"id": "1", "channel_id": "50", "attachments": [{"id": "2", "url": "https://cdn/x", "filename": "a.png"}]}
+    assert attachments.collect_jobs(message)[0]["channel_id"] == "50"
+
+
+# --- refreshing a stale signed URL ------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("https://cdn.discordapp.com/attachments/100/77/pic.png?ex=1", "100"),
+        ("https://media.discordapp.net/attachments/12345/999/x.jpg", "12345"),
+        ("not a url", None),
+        (None, None),
+    ],
+)
+def test_channel_id_from_url(url, expected):
+    assert attachments.channel_id_from_url(url) == expected
+
+
+def test_refresh_job_url_swaps_in_the_freshly_signed_url():
+    single = job(attachment_id="77")
+    before = dict(single)
+    fresh_message = {"attachments": [{"id": "77", "url": "https://cdn.discordapp.com/attachments/1/77/a.png?ex=fresh"}]}
+
+    def fetch_message(channel_id, message_id):
+        assert channel_id == "1", "must fall back to the id embedded in the job's own URL"
+        assert message_id == single["message_id"]
+        return fresh_message
+
+    refreshed = attachments.refresh_job_url(single, fetch_message)
+
+    assert refreshed["url"] == "https://cdn.discordapp.com/attachments/1/77/a.png?ex=fresh"
+    assert refreshed["channel_id"] == "1"
+    assert single == before, "the original job must be untouched"
+
+
+def test_refresh_job_url_prefers_a_recorded_channel_id_over_the_url():
+    single = {**job(), "channel_id": "999"}
+    seen = []
+
+    def fetch_message(channel_id, message_id):
+        seen.append(channel_id)
+        return {"attachments": [{"id": single["attachment_id"], "url": "https://cdn/refreshed"}]}
+
+    attachments.refresh_job_url(single, fetch_message)
+    assert seen == ["999"]
+
+
+@pytest.mark.parametrize(
+    "fetch_message",
+    [
+        lambda channel_id, message_id: None,  # message deleted, or channel unreadable
+        lambda channel_id, message_id: {"attachments": []},  # attachment gone from the message
+        lambda channel_id, message_id: {"attachments": [{"id": "77", "url": ""}]},  # no url on it
+    ],
+)
+def test_refresh_job_url_gives_up_when_the_attachment_cannot_be_recovered(fetch_message):
+    assert attachments.refresh_job_url(job(attachment_id="77"), fetch_message) is None
+
+
+def test_refresh_job_url_without_any_channel_id_gives_up():
+    single = {**job(), "channel_id": "", "url": "not a discord cdn url"}
+    assert attachments.refresh_job_url(single, lambda c, m: pytest.fail("must not be called")) is None
 
 
 def test_verbatim_keeps_original_extension(tmp_path, settings, stub_download):
@@ -360,6 +482,37 @@ def test_download_failure_is_reported_not_raised(tmp_path, settings, stub_downlo
     assert status == attachments.STATUS_FAILED
     assert "403" in detail
     assert record is None
+
+
+# --- _download's own retry, below the job level -----------------------------------------
+
+
+def test_download_retries_a_transport_error_then_succeeds(monkeypatch):
+    """A DNS hiccup or a reset connection - attachments.failed.jsonl's actual contents -
+    should cost a moment's wait, not the attachment."""
+    install_flaky_transport(
+        monkeypatch,
+        [httpx.ConnectError("Connection reset by peer"), httpx.ConnectError("nodename nor servname"), _FlakyResponse(b"the bytes")],
+    )
+    assert attachments._download("https://cdn.discordapp.com/x", max_bytes=1000) == b"the bytes"
+
+
+def test_download_gives_up_after_max_attempts(monkeypatch):
+    install_flaky_transport(monkeypatch, [httpx.ConnectError("1"), httpx.ConnectError("2"), httpx.ConnectError("3")])
+    with pytest.raises(httpx.ConnectError):
+        attachments._download("https://cdn.discordapp.com/x", max_bytes=1000)
+
+
+def test_download_does_not_retry_an_http_error_status(monkeypatch):
+    """A dead or invalid signed URL needs a fresh URL, not another attempt at the same one.
+
+    Only one outcome is supplied; if _download retried anyway, the second attempt would
+    raise IndexError from the exhausted list rather than the expected HTTPStatusError.
+    """
+    status_error = httpx.HTTPStatusError("403 Forbidden", request=None, response=None)
+    install_flaky_transport(monkeypatch, [_FlakyResponse(status_error=status_error)])
+    with pytest.raises(httpx.HTTPStatusError):
+        attachments._download("https://cdn.discordapp.com/x", max_bytes=1000)
 
 
 def test_video_is_skipped_without_ffmpeg(tmp_path, stub_download):
@@ -701,6 +854,85 @@ def test_interrupt_mid_submit_saves_the_jobs_never_handed_over(tmp_path, monkeyp
         pool.close()
 
 
+# --- refreshing a failed job's URL, from inside the pool -------------------------------
+
+
+def test_pool_refreshes_a_failed_job_and_retries_it(tmp_path, monkeypatch, settings):
+    """A dead signed URL: the pool asks Discord for a fresh one and tries again with it."""
+    calls = []
+
+    def fake_download(job_, outdir, settings_):
+        calls.append(job_["url"])
+        if job_["url"].endswith("/stale"):
+            return job_, attachments.STATUS_FAILED, "expired signature", None
+        return job_, attachments.STATUS_OK, "", None
+
+    def fetch_message(channel_id, message_id):
+        assert channel_id == "1"
+        return {"attachments": [{"id": "77", "url": "https://cdn.discordapp.com/attachments/1/77/fresh"}]}
+
+    monkeypatch.setattr(attachments, "download_attachment", fake_download)
+    pool = attachments.DownloadPool(str(tmp_path / "att"), settings, fetch_message=fetch_message)
+    try:
+        pool.submit([job(attachment_id="77", filename="stale")])
+        pool.finish()
+    finally:
+        pool.close()
+
+    assert calls == [
+        "https://cdn.discordapp.com/attachments/1/77/stale",
+        "https://cdn.discordapp.com/attachments/1/77/fresh",
+    ]
+    # Settled as one ok attachment, not as a failure followed by a separate success.
+    assert pool.counts == {attachments.STATUS_OK: 1}
+    assert pool.submitted == 2, "the retry is a real second submission, for slot accounting"
+
+
+def test_pool_only_refreshes_a_job_once(tmp_path, monkeypatch, settings):
+    """A URL that fails again after being refreshed is a real failure, not an infinite loop."""
+    calls = []
+    fetch_calls = []
+
+    def always_fails(job_, outdir, settings_):
+        calls.append(job_["url"])
+        return job_, attachments.STATUS_FAILED, "still no good", None
+
+    def fetch_message(channel_id, message_id):
+        fetch_calls.append(message_id)
+        return {"attachments": [{"id": "77", "url": "https://cdn.discordapp.com/attachments/1/77/fresh"}]}
+
+    monkeypatch.setattr(attachments, "download_attachment", always_fails)
+    pool = attachments.DownloadPool(str(tmp_path / "att"), settings, fetch_message=fetch_message)
+    try:
+        pool.submit([job(attachment_id="77", filename="stale")])
+        pool.finish()
+    finally:
+        pool.close()
+
+    assert len(calls) == 2, "one original attempt plus exactly one retry on the fresh URL"
+    assert len(fetch_calls) == 1, "a second failure must not trigger a second refresh"
+    assert pool.counts == {attachments.STATUS_FAILED: 1}
+
+
+def test_pool_records_an_ordinary_failure_when_the_message_is_gone(tmp_path, monkeypatch, settings):
+    """fetch_message returning None - the message was deleted - is not itself an error."""
+    monkeypatch.setattr(
+        attachments,
+        "download_attachment",
+        lambda job_, outdir, settings_: (job_, attachments.STATUS_FAILED, "expired signature", None),
+    )
+    pool = attachments.DownloadPool(str(tmp_path / "att"), settings, fetch_message=lambda c, m: None)
+    try:
+        pool.submit([job()])
+        pool.finish()
+    finally:
+        pool.close()
+
+    assert pool.counts == {attachments.STATUS_FAILED: 1}
+    failures = attachments.load_jobs(pool.failures_path())
+    assert failures[0]["attachment_id"] == job()["attachment_id"]
+
+
 # --- the phase orchestrator (the rescue tool's shape) ---------------------------------
 
 
@@ -812,6 +1044,7 @@ def test_load_jobs_skips_junk_and_duplicates(tmp_path):
     good = {
         "message_id": "1",
         "attachment_id": "2",
+        "channel_id": "",
         "url": "https://cdn/x",
         "filename": "f",
         "size": 3,
@@ -845,6 +1078,80 @@ def test_rescue_main_fetches_saved_jobs(tmp_path, monkeypatch, stub_download, th
     attachments.main()  # returns without SystemExit on success
 
     assert blob_for(make_image_bytes(), outdir).exists()
+
+
+def test_rescue_refreshes_an_expired_link_via_the_discord_api(tmp_path, monkeypatch, mock_api, stub_download, threaded_pool):
+    """The scenario that motivated refresh_job_url: an old .failed.jsonl entry whose
+    signed URL has since expired, recovered by asking Discord for the message again."""
+    stale_url = "https://cdn.discordapp.com/attachments/100/77/pic.png?ex=dead"
+    fresh_url = "https://cdn.discordapp.com/attachments/100/77/pic.png?ex=fresh"
+    saved = {
+        "message_id": "1100",
+        "attachment_id": "77",
+        "url": stale_url,
+        "filename": "pic.png",
+        "size": 100,
+        "kind": "image",
+    }
+    failed = tmp_path / "attachments.failed.jsonl"
+    failed.write_text(json.dumps(saved) + "\n")
+
+    def handler(request):
+        assert str(request.url) == f"{retriever.DISCORD_API_ENDPOINT}/channels/100/messages/1100"
+        return httpx.Response(
+            200,
+            json={
+                "id": "1100",
+                "channel_id": "100",
+                "attachments": [{"id": "77", "url": fresh_url, "filename": "pic.png", "size": 100}],
+            },
+        )
+
+    client = mock_api(handler)
+    monkeypatch.setattr(retriever, "build_client", lambda token: client)
+    monkeypatch.setenv("DISCORD_TOKEN", "x")
+
+    calls = stub_download({stale_url: RuntimeError("HTTP 403 (expired signature)"), fresh_url: make_image_bytes()})
+
+    outdir = tmp_path / "attachments"
+    monkeypatch.setattr(
+        "sys.argv",
+        ["prog", str(failed), "--attachment-dir", str(outdir), "--attachment-effort", "0"],
+    )
+    attachments.main()  # returns without SystemExit on success
+
+    assert calls == [stale_url, fresh_url]
+    assert blob_for(make_image_bytes(), outdir).exists()
+
+
+def test_rescue_without_a_token_cannot_refresh_and_still_records_the_failure(
+    tmp_path, monkeypatch, stub_download, threaded_pool, captured_logs
+):
+    """No DISCORD_TOKEN: a still-valid URL (the common case) is unaffected, and a dead
+    one fails exactly as it did before this feature existed - loudly, not silently."""
+    stale_url = "https://cdn.discordapp.com/attachments/100/77/pic.png"
+    saved = {
+        "message_id": "1100",
+        "attachment_id": "77",
+        "url": stale_url,
+        "filename": "pic.png",
+        "size": 100,
+        "kind": "image",
+    }
+    failed = tmp_path / "attachments.failed.jsonl"
+    failed.write_text(json.dumps(saved) + "\n")
+    stub_download({stale_url: RuntimeError("HTTP 403")})
+
+    outdir = tmp_path / "attachments"
+    monkeypatch.setattr(
+        "sys.argv",
+        ["prog", str(failed), "--attachment-dir", str(outdir), "--attachment-effort", "0"],
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        attachments.main()
+
+    assert exc_info.value.code == 1
+    assert any("No DISCORD_TOKEN" in message for message in captured_logs)
 
 
 def test_retriever_interrupt_saves_attachment_jobs(monkeypatch, tmp_path):

@@ -34,7 +34,8 @@ export DISCORD_TOKEN='your-token-here'
 
 ```sh
 uv run discord-message-retriever <id> <json|txt> <guild|channel|dm> \
-  [--after TIME] [--output-dir DIR] [--download-attachments]
+  [--after TIME] [--output-dir DIR] [--download-attachments] [--no-download-emotes] \
+  [--exclude-channel ID] [--exclude-name TEXT]
 ```
 
 `--after` takes any of three forms:
@@ -53,7 +54,8 @@ re-run's cursor stable; anything finer is taken literally, so `3 hours ago` mean
 hours rather than the start of today.
 
 `--download-attachments` is covered in its own section below, along with the flags that
-tune it.
+tune it. Custom emotes and stickers are collected by default and need no flag; see
+[Emotes and stickers](#emotes-and-stickers) for how to turn that off.
 
 Examples:
 
@@ -94,6 +96,35 @@ Log written (3.5 KiB): /home/you/archive/logs/discord_log_100_general_2026-07-28
 
 That report is printed even when the run exits non-zero — a truncated or interrupted run
 still wrote a file, and that is exactly when you need to know where it went.
+
+# Skipping channels
+
+A guild usually has a channel or two not worth archiving — a bot-spam dumping ground, a mod
+log with a hundred thousand entries. `--exclude-channel` and `--exclude-name` leave them out
+before a single message is fetched, and both repeat:
+
+```sh
+# By id (right-click the channel -> Copy Channel ID, with Developer Mode on)
+uv run discord-message-retriever <guild> json guild --exclude-channel 123 --exclude-channel 456
+
+# By name — any channel whose name contains the text, case-insensitive
+uv run discord-message-retriever <guild> json guild --exclude-name mod-log --exclude-name spam
+```
+
+Excluding a channel takes its threads with it, so a forum channel left out this way drops its
+posts too. Id exclusion is exact and needs no channel names, so it works even where the
+listing cannot be read; name exclusion is a case-insensitive substring matched against the
+guild's channel listing, and it matches top-level channels only — a thread is skipped via its
+parent, never by its own name. Whatever is skipped is reported, so an over-broad substring
+shows up rather than quietly taking more than you meant.
+
+The same two flags work on `discord-log-topup`, where they do double duty: a channel you have
+decided not to keep is dropped whether it is already in the log **or** newly discovered — so it
+does not come back on the next run. That second half matters, because a top-up otherwise
+rediscovers every guild channel the log does not yet cover and reads it from creation, the mod
+log included. Both flags apply to whole-guild runs and top-ups; a single-channel run you named
+explicitly is never filtered. Name exclusion needs the guild listing to resolve names, so a run
+that cannot read it falls back to the ids alone.
 
 # Attachments
 
@@ -254,9 +285,9 @@ uv run discord-attachment-rescue attachments.rescue.jsonl
 
 Run it within about a day, while the links are still valid; it needs no Discord token,
 skips anything already stored, and also accepts `attachments.failed.jsonl` as input to
-retry recorded failures directly. This matters most for `discord-log-topup --append`:
-the appended log's cursor has already moved past the fetched messages, so no later
-top-up would ever see those URLs again.
+retry recorded failures directly. This matters most for `discord-log-topup`, which
+appends by default: the log's cursor has already moved past the fetched messages, so no
+later top-up would ever see those URLs again.
 
 ## Conversion fails safe
 
@@ -327,16 +358,27 @@ verified crash-recovery story, and the concerns live in
 # Emotes and stickers
 
 A message that is nothing but `<:forsenScoots:1053336389900582952>` is unreadable without
-the image, so `--download-emotes` saves the custom emotes and stickers the messages refer
-to. One flag covers both.
+the image, so the custom emotes and stickers the messages refer to are saved alongside
+them. One flag covers both, and **it is on by default** — for a first retrieval and for
+every top-up alike.
 
 ```sh
-# During a run, alongside the message walk
-uv run discord-message-retriever 60000000000000009 json guild --download-emotes
+# Nothing to pass: the walk collects them
+uv run discord-message-retriever 60000000000000009 json guild
+uv run discord-log-topup logs/discord_log_....jsonl
 
-# Or from a log you already have — no Discord token needed
+# Opt out
+uv run discord-message-retriever 60000000000000009 json guild --no-download-emotes
+
+# Or fill the gap from a log you already have — no Discord token needed
 uv run discord-emote-download logs/discord_log_....jsonl
 ```
+
+Default-on where `--download-attachments` is not, and the asymmetry is the point.
+Attachments are an open-ended bet on bandwidth and disk that only you can size; a guild's
+whole emote set is a few thousand files of a few KB, fetched once and skipped by an id
+lookup ever after. A run that meets no emotes builds no pool, opens no connection and
+leaves no empty `emotes/` behind, so the default costs nothing when it is not wanted.
 
 Files land flat in `emotes/` and `stickers/`, named `{name}_{id}.{ext}` — for example
 `emotes/forsenSkol_1474647148015648838.webp` and `stickers/Wave_749054660769218631.json`.
@@ -371,18 +413,20 @@ version of an asset:
   sticker and never notice. Lottie stickers (roughly a third of all sticker traffic) are
   saved as raw Bodymovin `.json`; they need a Lottie player, not an image viewer.
 
-Re-running is cheap and safe. Whether an id is already stored is answered from a single
-`os.scandir()` per directory held in memory for the whole run, keyed on the id alone — so
-a renamed emote is not downloaded twice, an emote saved as `.webp` last run never
-re-requests the `.gif` that was never there, and a repeated emote costs one dictionary
-lookup rather than a filesystem check.
+Re-running is cheap and safe, which is what makes it safe to leave on. Whether an id is
+already stored is answered from a single `os.scandir()` per directory held in memory for
+the whole run, keyed on the id alone — so a renamed emote is not downloaded twice, an
+emote saved as `.webp` last run never re-requests the `.gif` that was never there, and a
+repeated emote costs one dictionary lookup rather than a filesystem check. At archive
+scale roughly 99% of sightings never reach even the disk map, and a daily top-up over a
+guild you already have the emotes for makes no CDN requests at all.
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--download-emotes` | off | save emotes and stickers as well |
+| `--download-emotes` / `--no-download-emotes` | **on** | save emotes and stickers as well |
 | `--emote-dir` | `emotes` | where emotes go |
 | `--sticker-dir` | `stickers` | where stickers go |
-| `--emote-workers` | 8 | parallel downloads |
+| `--emote-workers` | 32 | parallel downloads |
 
 Failures are appended to `emotes.failed.jsonl` / `stickers.failed.jsonl`. An emote that has
 been deleted from Discord is reported as `unavailable` rather than failed, and does not
@@ -393,14 +437,31 @@ fail the run — a re-run would give the identical answer.
 `discord-log-topup` fetches only what has been posted since an existing log was taken.
 
 ```sh
-uv run discord-log-topup logs/discord_log_....jsonl
-uv run discord-log-topup logs/....jsonl --append               # grow the log in place
+uv run discord-log-topup logs/discord_log_....jsonl            # grows the log in place
 uv run discord-log-topup logs/....jsonl --download-attachments # and their attachments
+uv run discord-log-topup logs/....jsonl --no-append            # snapshot; log untouched
 ```
+
+**The log is grown in place**, which is what makes "the log is its own state file" true —
+the cursor only advances if the new messages land where the next run will look for them.
+Run it again tomorrow and it fetches exactly what tomorrow added.
+
+`--no-append` writes a separate dated `logs/discord_topup_*.jsonl` instead and leaves your
+log alone. Useful for a one-shot look at what is new, but it is a snapshot and not an
+archive: it records the channels that had something new and says *nothing at all* about
+the ones that did not. Point a later top-up at that snapshot and every quiet channel is
+missing from it, so each is treated as a channel never seen before and read from its
+creation. Snapshots have to be merged back by hand, or not chained at all.
 
 It takes the same `--download-attachments` flags as the retriever, into the same flat
 `attachments/` directory. A top-up is a live fetch, so the CDN links it receives are
 freshly signed — the expiry that rules out back-filling an old log does not apply.
+
+Emotes and stickers come along by default here too, and a top-up is the case that most
+wants them: it sees only what has been posted since last time, so nearly every emote in
+it is already on disk and costs one dictionary lookup, while the genuinely new ones are
+exactly what an archive grown by daily top-ups would otherwise be quietly missing.
+`--no-download-emotes` turns it off.
 
 The log is its own state file. Each channel's newest recorded message id becomes the
 cursor for that channel, so there is no sidecar checkpoint that can drift out of sync
@@ -415,8 +476,7 @@ stale `last_message_id` costs one empty request rather than any messages. On a m
 quiet guild this removes the bulk of the search traffic that used to push whole runs
 into 429 territory. `--recheck-all` forces the search everywhere.
 
-By default it writes a new dated `logs/discord_topup_*.jsonl` and leaves your log untouched;
-`--append` grows the original instead.
+A run that finds nothing new leaves the log byte-for-byte unchanged.
 
 Discovery is automatic: every run also looks for channels and threads the log has never
 seen and reads them from their creation. That covers channels and threads created since
@@ -495,11 +555,13 @@ lost would mean the top-up never exits 0 again, which breaks both cron use and t
 "re-run until it exits 0" contract above — losing access is a fact about the guild, not an
 error in the run.
 
-Note this is one of only two pieces of sidecar state in the project, against the grain of
-"the log is its own state file". It earns the exception: a channel absent from the log is
-indistinguishable from one that was never seen, so *when we last failed to read it*
-genuinely cannot be derived from the log. The other is the thread schedule below, which
-earns it the same way.
+Note this is one of only two pieces of sidecar state that stand in for what the log cannot
+record, against the grain of "the log is its own state file". It earns the exception: a
+channel absent from the log is indistinguishable from one that was never seen, so *when we
+last failed to read it* genuinely cannot be derived from the log. The other is the thread
+schedule below, which earns it the same way. (`.data` also holds the request identity and
+cookies — see [Looking like a real client](#looking-like-a-real-client) — but those decide
+how a request looks, not what it fetches, so they sit outside this argument.)
 
 ## Threads that have gone quiet
 
@@ -562,6 +624,31 @@ Note that discovery's own cost is unchanged — listing archived threads still t
 one request per hundred threads per parent channel, every run. This removes the two
 requests *per thread*, which is the part that scales with the junk.
 
+## Staying under the rate limits
+
+The mechanisms above cut the *number* of requests; this one paces the ones that remain.
+Discord limits the search endpoint — the call that sizes each channel's progress bar — far
+more tightly than the rest of the API, and firing them back to back makes a large guild 429
+on nearly every one. The per-request retry waited each 429 out but did nothing to stop the
+next, so the whole run crawled from one 429 to the next.
+
+So each route now paces itself, adaptively. A 429 widens the gap between requests to that
+route — at least doubling it, and never below the `retry-after` Discord returned; a clean
+streak eases it back, but never below that same window, so it does not drift back into 429s.
+It is plain AIMD (the way TCP finds a link's capacity) and it is told nothing about Discord's
+actual limits: it converges on whatever rate stops drawing 429s, which is what keeps it
+working if those limits change. On the search endpoint, which always sends a `retry-after`,
+that means a single teaching 429 and then effectively none — the rest of a several-thousand
+thread guild runs clean.
+
+Nothing to configure. It keys on the route, so the tightly limited search paces itself
+without slowing the message walk — which shares neither its bucket nor its pace — and it
+resets each run. The first time it slows a route, it says so:
+
+```
+Rate limited on …/guilds/{id}/messages/search; pacing it at 3.0s between requests to stop drawing 429s
+```
+
 # Finding deleted messages
 
 `discord-log-diff` compares a JSONL log against the guild as it is now and reports every
@@ -580,6 +667,61 @@ different things. Edits are listed separately from deletions.
 
 Exits 1 when something is genuinely missing, so it can be run from cron. Input must be
 uncompressed JSONL; a compressed file is rejected with a clear message.
+
+# Deleting a user's messages
+
+`discord-message-deleter` removes every message a user posted, for honouring an erasure
+request. Discord has no bulk "delete everything by this user" across a guild, so a full
+history has to be removed one message at a time — and the log is what says which messages
+those are.
+
+```sh
+# Preview only: who and what would go, nothing deleted
+uv run discord-message-deleter path/to/discord_log_....jsonl <user-id>
+
+# Actually delete
+uv run discord-message-deleter path/to/log.jsonl <user-id> --confirm
+```
+
+It **previews by default** and only deletes with `--confirm`, so you can see exactly what
+will go — a per-author and per-channel breakdown, the date span, and how many carry
+attachments — before anything does. Pass more than one id to wipe several users at once.
+
+Deletion is irreversible, and Discord purges the attachment object along with the message,
+so **the log is the only record left afterwards.** Coverage is only as good as that log:
+[top up](#incremental-top-ups) first, or anything newer than your last scrape survives.
+
+Two things make an interrupted run safe to simply re-run. Every outcome is written to a
+manifest (`deleted_<user ids>.jsonl`, or `--manifest`) as it happens, and a re-run skips
+what is already settled there without touching the API — so `--confirm` picks up exactly
+where it stopped. And it paces itself: `--delay` (default 2.5s) is a floor, widened
+automatically whenever Discord rate-limits a delete and eased back after a clean streak,
+because a burst of deletes from a user token is exactly what gets an account flagged.
+`--restart` ignores the manifest and re-checks every message from the beginning.
+
+Exits non-zero unless every targeted message is gone — a failure, a channel you lack
+permission in, or a rejected token all keep the run from a false success, since a silent
+one would leave someone's messages quietly in place.
+
+# Looking like a real client
+
+Every request carries your user token, so every request is attributable to your account —
+which makes it worth having those requests look like the Discord client they claim to be.
+`curl_cffi` handles the transport half: a BoringSSL ClientHello and a real Chrome HTTP/2
+profile, so the TLS and h2 fingerprints match the User-Agent rather than contradicting it.
+The identity and header half — the `x-super-properties` blob, the `x-discord-*` headers,
+the per-request `referer` — is assembled in `client.py`.
+
+Two small files in `.data/` stop a run presenting as a brand-new device every time.
+`identity.json` holds the installation id and the web client's build number (refreshed at
+most once a day from an unauthenticated page load), and `cookies.json` carries the session
+cookies forward between runs. Both are optimisations rather than sources of truth — delete
+either and the next run rebuilds it — and `cf_clearance` is deliberately never written,
+since it is bound to an IP and fingerprint a later run may not share.
+
+`discord-log-topup`'s `--data-dir` relocates all of `.data` together: the identity and
+cookies alongside the access backoff and thread schedule. The other tools always use
+`.data` in the working directory.
 
 # Development
 

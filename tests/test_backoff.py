@@ -124,6 +124,19 @@ def test_missing_state_directory_is_not_an_error(tmp_path):
     assert state.due("100") is True
 
 
+def test_an_entry_missing_next_due_does_not_crash_reporting(tmp_path):
+    """load() only vets `failures`, so a truncated entry can reach wait_remaining without
+    a next_due - and reporting it must cost a slow run, not a TypeError at summary time."""
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    (data_dir / "channel_access.json").write_text(json.dumps({"version": 1, "channels": {"100": {"failures": 1}}}))
+
+    state = backoff.AccessBackoff.load(str(data_dir))
+
+    assert state.due("100", now=1000) is True  # no next_due reads as due
+    assert state.wait_remaining("100", now=1000) == -1000  # 0 - now, not a crash
+
+
 def test_saved_state_is_readable_json(tmp_path):
     """Machine-local, but a human debugging a stuck channel should be able to read it."""
     state = backoff.AccessBackoff(str(tmp_path / "s.json"))

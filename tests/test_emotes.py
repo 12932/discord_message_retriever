@@ -946,12 +946,66 @@ def test_retriever_downloads_emotes_during_the_walk(retriever_api, stub_fetch, t
     assert len(calls) == 1
 
 
-def test_retriever_without_the_flag_collects_nothing(retriever_api, stub_fetch, tmp_path, monkeypatch):
+def test_retriever_downloads_emotes_with_no_flag_at_all(retriever_api, stub_fetch, tmp_path, monkeypatch):
+    """The default. A first retrieval collects emotes without being asked to.
+
+    An archive whose messages are `<:name:id>` markup with no images is not an archive,
+    and the cost of avoiding that is a few KB per distinct emote, once, ever.
+    """
     monkeypatch.chdir(tmp_path)
     retriever_api([message(500, content=f"<:flushedbread:{STATIC_ID}>")])
     calls = stub_fetch({emote_url(STATIC_ID, "png"): PNG})
 
-    run_retriever(monkeypatch, ["discord-message-retriever", "100", "json", "channel"])
+    code = run_retriever(monkeypatch, ["discord-message-retriever", "100", "json", "channel"])
+
+    assert code == 0
+    assert (tmp_path / "emotes" / f"flushedbread_{STATIC_ID}.png").exists()
+    assert len(calls) == 1
+
+
+def test_retriever_opting_out_collects_nothing(retriever_api, stub_fetch, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    retriever_api([message(500, content=f"<:flushedbread:{STATIC_ID}>")])
+    calls = stub_fetch({emote_url(STATIC_ID, "png"): PNG})
+
+    run_retriever(monkeypatch, ["discord-message-retriever", "100", "json", "channel", "--no-download-emotes"])
 
     assert calls == []
     assert not (tmp_path / "emotes").exists()
+
+
+def test_a_run_with_no_emotes_in_it_leaves_no_directories(retriever_api, stub_fetch, tmp_path, monkeypatch):
+    """What makes the default free: the pool costs nothing until it is given work.
+
+    No emote in any message means no client, no threads and no `emotes/` sitting empty in
+    the working directory of someone who never wanted it.
+    """
+    monkeypatch.chdir(tmp_path)
+    retriever_api([message(500, content="plain text, no emotes here")])
+    calls = stub_fetch({})
+
+    code = run_retriever(monkeypatch, ["discord-message-retriever", "100", "json", "channel"])
+
+    assert code == 0
+    assert calls == []
+    assert not (tmp_path / "emotes").exists()
+    assert not (tmp_path / "stickers").exists()
+
+
+def test_retriever_skips_an_emote_an_earlier_run_already_stored(retriever_api, stub_fetch, tmp_path, monkeypatch):
+    """The second run of a growing archive is the common case, and it must cost nothing.
+
+    Matched on the id alone, so the stored file's name being nothing like the emote's
+    current one - it was renamed upstream - still counts as having it.
+    """
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "emotes").mkdir()
+    (tmp_path / "emotes" / f"someoldname_{STATIC_ID}.png").write_bytes(PNG)
+    retriever_api([message(500, content=f"<:flushedbread:{STATIC_ID}>")])
+    calls = stub_fetch({emote_url(STATIC_ID, "png"): PNG})
+
+    code = run_retriever(monkeypatch, ["discord-message-retriever", "100", "json", "channel"])
+
+    assert code == 0
+    assert calls == [], "an emote already on disk was fetched again"
+    assert not (tmp_path / "emotes" / f"flushedbread_{STATIC_ID}.png").exists()

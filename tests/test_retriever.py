@@ -7,7 +7,7 @@ import arrow
 import httpx
 import pytest
 
-from discord_message_retriever import retriever
+from discord_message_retriever import retriever, throttle
 
 from .conftest import message, paging_handler
 
@@ -89,6 +89,24 @@ def test_transport_error_is_retried_then_raises(mock_api):
     mock_api(handler)
     with pytest.raises(retriever.DiscordApiError):
         retriever.request_api_data("https://discord.com/api/v9/x")
+
+
+def test_a_429_teaches_the_route_to_pace_itself(mock_api):
+    """The proactive half: request_api_data feeds every outcome to the throttle, so the
+    route that just 429'd carries a non-zero spacing into the next request."""
+    calls = {"n": 0}
+
+    def handler(request):
+        calls["n"] += 1
+        # No retry-after, so the reactive retry sleeps ~nothing here; the throttle still
+        # learns from the 429 and floors the spacing at MIN_STEP.
+        return httpx.Response(429, json={}) if calls["n"] == 1 else httpx.Response(200, json={"ok": True})
+
+    mock_api(handler)
+    url = "https://discord.com/api/v9/guilds/1/messages/search?channel_id=2"
+
+    assert retriever.request_api_data(url) == {"ok": True}, "it still recovers on the retry"
+    assert retriever.THROTTLE.spacing(url) == throttle.MIN_STEP, "and the route now paces itself"
 
 
 # --- truncation reporting -------------------------------------------------------------
@@ -223,6 +241,27 @@ def test_an_empty_directory_means_the_working_directory():
 
 
 # --- channel metadata and counts -----------------------------------------------------
+
+
+def test_get_message_returns_the_raw_message(mock_api):
+    def handler(request):
+        assert str(request.url) == f"{retriever.DISCORD_API_ENDPOINT}/channels/100/messages/200"
+        return httpx.Response(200, json={"id": "200", "channel_id": "100", "attachments": []})
+
+    mock_api(handler)
+    assert retriever.get_message("100", "200") == {"id": "200", "channel_id": "100", "attachments": []}
+
+
+@pytest.mark.parametrize("status", [403, 404])
+def test_get_message_returns_none_when_the_message_or_channel_is_gone(mock_api, status):
+    mock_api(lambda request: httpx.Response(status))
+    assert retriever.get_message("100", "200") is None
+
+
+def test_get_message_returns_none_and_warns_on_a_persistent_error(mock_api, captured_logs):
+    mock_api(lambda request: httpx.Response(500))
+    assert retriever.get_message("100", "200") is None
+    assert any("Could not refresh message 200" in message for message in captured_logs)
 
 
 def test_describe_channel_returns_name_dm_flag_and_guild_in_one_request(mock_api):
@@ -691,7 +730,7 @@ def test_after_seeds_the_cursor_and_never_duplicates_the_param(mock_api):
             return httpx.Response(200, json={"total_results": 10})
         if "/messages" not in url:
             return httpx.Response(200, json={"name": "general", "guild_id": "1"})
-        if "limit=100&after=" in url:
+        if f"limit={retriever.MSG_LIMIT}&after=" in url:
             return httpx.Response(200, json=[{"id": "9000"}])
         if "after=8999" in url:
             return httpx.Response(200, json=[message(9200), message(9100)])
@@ -807,6 +846,24 @@ def test_failed_channel_listing_makes_the_guild_run_exit_nonzero(monkeypatch, tm
     assert list(tmp_path.iterdir()) == [], "no output file should pretend to be the guild"
 
 
+@pytest.mark.parametrize("bad_id", ["not-an-id", "12ab34", "1234 5678", ""])
+def test_a_non_numeric_id_is_rejected_before_any_request(monkeypatch, captured_logs, bad_id):
+    """A typo'd id fails with one clear line, before a client is ever built or a request made."""
+    monkeypatch.setenv("DISCORD_TOKEN", "test")
+    monkeypatch.setattr(retriever, "build_client", lambda *a, **k: pytest.fail("the guard must fire before build_client"))
+    monkeypatch.setattr("sys.argv", ["prog", bad_id, "json", "channel"])
+
+    assert run_main() == 1
+    assert any("not a valid Discord id" in line for line in captured_logs)
+
+
+def test_an_id_with_surrounding_whitespace_is_accepted(guild_api, monkeypatch, tmp_path):
+    """Copy-paste picks up stray spaces; stripping them beats rejecting a real id."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["prog", "  600000000000000005 ", "json", "guild"])
+    assert run_main() == 0
+
+
 def install_client(monkeypatch, handler):
     monkeypatch.setattr(
         retriever,
@@ -854,6 +911,50 @@ def test_guild_run_includes_thread_messages(monkeypatch, tmp_path):
     produced = next((tmp_path / retriever.DEFAULT_LOG_DIR).iterdir())
     ids = {json.loads(line)["id"] for line in produced.read_text().splitlines()}
     assert ids == {str(i) for i in [*range(1000, 1005), *range(2000, 2003), *range(3000, 3002)]}
+
+
+def test_guild_run_excludes_channels_by_id_and_name_with_their_threads(monkeypatch, tmp_path):
+    """--exclude-channel and --exclude-name drop the channels and any thread beneath them."""
+    live = [message(i, channel_id="10") for i in range(1000, 1005)]  # keep
+    live += [message(i, channel_id="20") for i in range(2000, 2005)]  # exclude by name "mod"
+    live += [message(i, channel_id="30") for i in range(3000, 3005)]  # exclude by id
+    live += [message(i, channel_id="900") for i in range(4000, 4003)]  # thread under excluded 20
+    live += [message(i, channel_id="901") for i in range(5000, 5003)]  # thread under kept 10
+    pager = paging_handler(live)
+
+    def handler(request):
+        url = str(request.url)
+        if url.split("?")[0].endswith("/threads/active"):
+            return httpx.Response(
+                200,
+                json={"threads": [{"id": "900", "parent_id": "20", "type": 11}, {"id": "901", "parent_id": "10", "type": 11}]},
+            )
+        if "/threads/archived/" in url:
+            return httpx.Response(200, json={"threads": [], "has_more": False})
+        if "/guilds/" in url and url.split("?")[0].endswith("/channels"):
+            return httpx.Response(
+                200,
+                json=[
+                    {"id": "10", "type": 0, "name": "general"},
+                    {"id": "20", "type": 0, "name": "mod-log"},
+                    {"id": "30", "type": 0, "name": "announcements"},
+                ],
+            )
+        if "/guilds/" in url and "/messages" not in url:
+            return httpx.Response(200, json={"name": "TestGuild"})
+        return pager(request)
+
+    install_client(monkeypatch, handler)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        "sys.argv",
+        ["prog", "1", "json", "guild", "--exclude-name", "mod", "--exclude-channel", "30"],
+    )
+
+    assert run_main() == 0
+    produced = next((tmp_path / retriever.DEFAULT_LOG_DIR).iterdir())
+    channels = {json.loads(line)["channel_id"] for line in produced.read_text().splitlines()}
+    assert channels == {"10", "901"}, "excluded channels and the thread under one of them are all skipped"
 
 
 def test_forum_content_is_reached_through_its_threads(monkeypatch, tmp_path):
@@ -989,8 +1090,11 @@ def test_missing_token_exits_with_a_clear_error(monkeypatch):
 
 
 def test_every_timeout_phase_is_bounded():
-    t = retriever.DEFAULT_TIMEOUT
-    assert None not in (t.connect, t.read, t.write, t.pool)
+    # curl_cffi takes (connect, total) where httpx took four separate phases. The property
+    # worth holding on to is the same one: neither may be unbounded, or a stalled request
+    # outlives the run that made it.
+    assert retriever.CONNECT_TIMEOUT > 0
+    assert retriever.TOTAL_TIMEOUT > retriever.CONNECT_TIMEOUT
 
 
 # --- the sign-off -------------------------------------------------------------------
