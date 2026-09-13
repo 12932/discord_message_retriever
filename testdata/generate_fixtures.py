@@ -153,6 +153,27 @@ def write_logs():
         fh.write("".join(f"{line}\n" for line in text_lines))
 
 
+def write_data_dir():
+    """The .data/ state files, written by the classes that own them, at fixed timestamps."""
+    from discord_message_retriever.backoff import AccessBackoff
+    from discord_message_retriever.dormancy import ThreadSchedule
+
+    data_dir = os.path.join(ROOT, "data")
+    os.makedirs(data_dir, exist_ok=True)
+
+    access = AccessBackoff(os.path.join(data_dir, "channel_access.json"))
+    access.record_refusal("100000000000000003", now=1_700_000_000.0)
+    access.record_refusal("100000000000000003", now=1_700_003_600.0)
+    access.record_refusal("100000000000000004", now=1_700_000_000.5)
+    access.save()
+
+    schedule = ThreadSchedule(os.path.join(data_dir, "thread_dormancy.json"))
+    schedule.record_check("400000000000000001", now=1_700_000_000.0)
+    schedule.record_check("400000000000000002", now=1_700_000_100.25)
+    schedule.save()
+
+
 if __name__ == "__main__":
     write_logs()
+    write_data_dir()
     print(f"fixtures written under {ROOT}")
