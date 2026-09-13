@@ -386,9 +386,23 @@ const (
 	FrameBytes = 4 << 20
 )
 
-// NewWriter prepares a writer for path. Nothing is opened until the first WriteLine.
+// NewWriter prepares a writer for path, choosing zstd when the name ends in .zst. Nothing is
+// opened until the first WriteLine.
 func NewWriter(path string) *Writer {
 	return &Writer{path: path, compress: IsCompressedPath(path)}
+}
+
+// NewWriterFormat prepares a writer with the format decided by the caller - what a top-up
+// appending to an existing log needs, since it must follow the file's bytes, not its name.
+func NewWriterFormat(path string, compress bool) *Writer {
+	return &Writer{path: path, compress: compress}
+}
+
+// IsCompressedFile reports whether an existing log is zstd, by its bytes. A missing or empty
+// file is plain.
+func IsCompressedFile(path string) bool {
+	format, err := DetectCompression(path)
+	return err == nil && format == FormatZstd
 }
 
 // Path is the file this writer appends to.

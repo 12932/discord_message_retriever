@@ -60,15 +60,6 @@ func stub() func(*cobra.Command, []string) error {
 	}
 }
 
-func newTopupCmd() *cobra.Command {
-	return &cobra.Command{
-		Use:   "topup <logfile>",
-		Short: "Fetch only what has been posted since an existing log was taken",
-		Args:  cobra.ExactArgs(1),
-		RunE:  stub(),
-	}
-}
-
 func newDiffCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "diff <logfile>",
