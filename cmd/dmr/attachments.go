@@ -10,6 +10,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/12932/discord_message_retriever/internal/attachments"
+	"github.com/12932/discord_message_retriever/internal/attachments/avif"
 	"github.com/12932/discord_message_retriever/internal/backoff"
 	"github.com/12932/discord_message_retriever/internal/discord"
 	"github.com/12932/discord_message_retriever/internal/ui"
@@ -125,12 +126,7 @@ func newAttachmentsCmd() *cobra.Command {
 	}
 	parent.AddCommand(
 		newAttachmentsRescueCmd(),
-		&cobra.Command{
-			Use:   "compress",
-			Short: "Encode spooled originals to AVIF; resumable, converges to an empty spool",
-			Args:  cobra.NoArgs,
-			RunE:  stub(),
-		},
+		newAttachmentsCompressCmd(),
 		&cobra.Command{
 			Use:   "reindex",
 			Short: "Add index entries for legacy <message_id>_<attachment_id> files",
@@ -243,10 +239,70 @@ already expired via the Discord API. Anything already stored is skipped.`,
 	return cmd
 }
 
-// runCompressPhase is stage two. Until it lands, downloads stay spooled.
-var runCompressPhase = func(_ context.Context, flags attachmentFlags, _ *ui.Progress) (map[attachments.Status]int, error) {
-	if spooled := attachments.SpooledFiles(flags.dir); len(spooled) > 0 {
-		slog.Info(fmt.Sprintf("%d downloaded attachment(s) await compression; run `dmr attachments compress` whenever convenient - the bytes are local, so there is no deadline", len(spooled)))
+// compressDeps is how the compress stage encodes and extracts frames; tests inject fakes.
+var compressDeps attachments.CompressDeps
+
+func (f *attachmentFlags) compressDeps() (attachments.CompressDeps, error) {
+	deps := compressDeps
+	if deps.Encoder == nil {
+		encoder, err := avif.New(f.attachmentEncoder)
+		if err != nil {
+			return deps, err
+		}
+		deps.Encoder = encoder
 	}
-	return nil, nil
+	return deps, nil
+}
+
+// runCompressPhase is stage two: sweep the spool into AVIF blobs. Local-only and resumable.
+var runCompressPhase = func(ctx context.Context, flags attachmentFlags, progress *ui.Progress) (map[attachments.Status]int, error) {
+	deps, err := flags.compressDeps()
+	if err != nil {
+		return nil, exitWith(1, err)
+	}
+	counts := attachments.RunCompressPhase(ctx, flags.dir, flags.settings(), deps, progress)
+	if ctx.Err() != nil {
+		slog.Warn("Compression interrupted - nothing is lost; resume any time with `dmr attachments compress`")
+		return counts, exitWith(exitInterrupted, nil)
+	}
+	if len(counts) > 0 {
+		slog.Info("Attachment compression: " + attachments.Summarise(counts))
+	}
+	return counts, nil
+}
+
+func newAttachmentsCompressCmd() *cobra.Command {
+	var flags attachmentFlags
+	cmd := &cobra.Command{
+		Use:   "compress",
+		Short: "Encode spooled originals to AVIF; resumable, converges to an empty spool",
+		Long: `Compress downloaded attachments waiting in the spool directory
+(<attachment-dir>_to_be_compressed) into their final AVIF form. Local-only and fully
+resumable: interrupt it whenever, re-run it whenever, until it reports an empty spool.`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if err := flags.validate(); err != nil {
+				return exitWith(1, err)
+			}
+			if len(attachments.SpooledFiles(flags.dir)) == 0 {
+				slog.Info(fmt.Sprintf("Nothing awaiting compression in %s", attachments.SpoolDir(flags.dir)))
+				return nil
+			}
+			ctx, stop := interruptContext()
+			defer stop()
+			progress := ui.NewProgress()
+			counts, err := runCompressPhase(ctx, flags, progress)
+			progress.Stop()
+			if err != nil {
+				return err
+			}
+			slog.Info("Compression: " + attachments.Summarise(counts))
+			if failed := counts[attachments.StatusFailed]; failed > 0 {
+				return exitWith(1, fmt.Errorf("%d file(s) would not compress and stay spooled; re-run to retry them", failed))
+			}
+			return nil
+		},
+	}
+	flags.addTuning(cmd)
+	return cmd
 }
