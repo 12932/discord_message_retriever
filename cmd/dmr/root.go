@@ -1,17 +1,10 @@
 package main
 
 import (
-	"errors"
 	"fmt"
 
 	"github.com/spf13/cobra"
 )
-
-// The exit code a stub returns until its task lands. Distinct from 1, which every real
-// command uses to mean "the run did not fully succeed".
-const exitNotImplemented = 2
-
-var errNotImplemented = errors.New("not yet implemented")
 
 func newRootCmd() *cobra.Command {
 	root := &cobra.Command{
@@ -49,22 +42,5 @@ func newVersionCmd() *cobra.Command {
 			_, err := fmt.Fprintln(cmd.OutOrStdout(), version)
 			return err
 		},
-	}
-}
-
-// stub returns a RunE that reports the command as not yet implemented. Each task in the
-// port replaces one of these with the real implementation.
-func stub() func(*cobra.Command, []string) error {
-	return func(cmd *cobra.Command, _ []string) error {
-		return exitWith(exitNotImplemented, fmt.Errorf("%s: %w", cmd.CommandPath(), errNotImplemented))
-	}
-}
-
-func newDeleteCmd() *cobra.Command {
-	return &cobra.Command{
-		Use:   "delete <logfile> <user-id>...",
-		Short: "Delete every logged message by the given users (preview unless --confirm)",
-		Args:  cobra.MinimumNArgs(2),
-		RunE:  stub(),
 	}
 }
