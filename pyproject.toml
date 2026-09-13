@@ -26,7 +26,7 @@ discord-attachment-verify = "discord_message_retriever.attachments:verify_main"
 discord-emote-download = "discord_message_retriever.emotes:main"
 
 [build-system]
-requires = ["uv_build>=0.11,<0.12"]
+requires = ["uv_build>=0.11,<0.13"]
 build-backend = "uv_build"
 
 [dependency-groups]
