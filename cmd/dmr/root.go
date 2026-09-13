@@ -60,15 +60,6 @@ func stub() func(*cobra.Command, []string) error {
 	}
 }
 
-func newRetrieveCmd() *cobra.Command {
-	return &cobra.Command{
-		Use:   "retrieve <id> <guild|channel|dm>",
-		Short: "Retrieve messages from a guild, channel, or DM into a new log",
-		Args:  cobra.ExactArgs(2),
-		RunE:  stub(),
-	}
-}
-
 func newTopupCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "topup <logfile>",

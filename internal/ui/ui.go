@@ -53,7 +53,11 @@ func (h *Handler) Handle(_ context.Context, r slog.Record) error {
 	b.WriteByte('\n')
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	_, err := io.WriteString(h.out, b.String())
+	out := h.out
+	if out == nil {
+		out = output()
+	}
+	_, err := io.WriteString(out, b.String())
 	return err
 }
 
@@ -75,9 +79,11 @@ func (h *Handler) WithAttrs(attrs []slog.Attr) slog.Handler {
 func (h *Handler) WithGroup(string) slog.Handler { return h }
 
 // Setup installs the handler as the default logger, writing to stderr so stdout stays clean
-// for commands whose output is data (export, diff --output to stdout).
-func Setup(level slog.Level) {
-	slog.SetDefault(slog.New(NewHandler(os.Stderr, level)))
+// for commands whose output is data. The handler is built with a nil writer, meaning
+// "wherever ui currently points", which a running Progress redirects above its bars.
+func Setup(stderr io.Writer, level slog.Level) {
+	setBaseOutput(stderr)
+	slog.SetDefault(slog.New(NewHandler(nil, level)))
 }
 
 // HumanSize renders a byte count as 575 B, 3.5 KiB, 230.1 MiB.

@@ -61,7 +61,9 @@ type Options struct {
 	ActiveThreads []map[string]any
 	// ArchivedThreads, keyed by parent channel id, are returned by the archived listing.
 	ArchivedThreads map[string][]map[string]any
-	// Override lets a test take over any URL containing the key. It runs first.
+	// Override lets a test take over any URL containing the key. It runs first. An override
+	// that returns a zero Response (Status 0) and nil error declines, and the request falls
+	// through to the fake's normal handling.
 	Override map[string]discord.Handler
 }
 
@@ -122,7 +124,10 @@ func (p *Paging) Handler(req discord.Request) (discord.Response, error) {
 	u := req.URL
 	for key, h := range p.opts.Override {
 		if strings.Contains(u, key) {
-			return h(req)
+			resp, err := h(req)
+			if err != nil || resp.Status != 0 {
+				return resp, err
+			}
 		}
 	}
 	path := pathOf(u)

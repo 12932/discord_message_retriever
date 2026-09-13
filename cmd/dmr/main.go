@@ -22,7 +22,7 @@ func main() {
 // run executes the CLI and maps its outcome to a process exit code. Kept separate from
 // main so tests can drive the whole command tree in-process.
 func run(args []string, stdout, stderr io.Writer) int {
-	ui.Setup(slog.LevelInfo)
+	ui.Setup(stderr, slog.LevelInfo)
 	root := newRootCmd()
 	root.SetArgs(args)
 	root.SetOut(stdout)
