@@ -60,15 +60,6 @@ func stub() func(*cobra.Command, []string) error {
 	}
 }
 
-func newDiffCmd() *cobra.Command {
-	return &cobra.Command{
-		Use:   "diff <logfile>",
-		Short: "Report logged messages that have since been deleted or edited",
-		Args:  cobra.ExactArgs(1),
-		RunE:  stub(),
-	}
-}
-
 func newDeleteCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "delete <logfile> <user-id>...",
