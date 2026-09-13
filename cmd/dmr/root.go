@@ -145,18 +145,3 @@ func newEmotesCmd() *cobra.Command {
 	})
 	return parent
 }
-
-func newExportCmd() *cobra.Command {
-	parent := &cobra.Command{
-		Use:   "export",
-		Short: "Render a JSONL log in another format",
-		RunE:  func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
-	}
-	parent.AddCommand(&cobra.Command{
-		Use:   "text <logfile>",
-		Short: "Render a log as the plain-text format, sorted by message id",
-		Args:  cobra.ExactArgs(1),
-		RunE:  stub(),
-	})
-	return parent
-}

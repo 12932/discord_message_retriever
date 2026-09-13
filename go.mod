@@ -3,6 +3,7 @@ module github.com/12932/discord_message_retriever
 go 1.27.1
 
 require (
+	github.com/klauspost/compress v1.18.4
 	github.com/spf13/cobra v1.10.2
 	github.com/stretchr/testify v1.11.1
 )

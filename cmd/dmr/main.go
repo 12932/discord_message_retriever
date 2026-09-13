@@ -6,7 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
+
+	"github.com/12932/discord_message_retriever/internal/ui"
 )
 
 // version is stamped by the linker at release time (see Makefile / goreleaser).
@@ -19,6 +22,7 @@ func main() {
 // run executes the CLI and maps its outcome to a process exit code. Kept separate from
 // main so tests can drive the whole command tree in-process.
 func run(args []string, stdout, stderr io.Writer) int {
+	ui.Setup(slog.LevelInfo)
 	root := newRootCmd()
 	root.SetArgs(args)
 	root.SetOut(stdout)

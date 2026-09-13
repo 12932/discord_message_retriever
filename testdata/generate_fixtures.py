@@ -1,0 +1,158 @@
+"""Generate the golden fixtures under testdata/ from the Python implementation.
+
+The Go port has to read everything the Python tool wrote, so the fixtures are produced by
+the Python code itself rather than typed by hand. Run with `uv run python
+testdata/generate_fixtures.py` from the repository root; every file it writes is
+deterministic so a re-run is a no-op for git.
+
+This script is deleted with the Python sources at the end of the port; the fixtures stay.
+"""
+
+import json
+import os
+from compression import zstd
+
+from discord_message_retriever import retriever
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+LOGS = os.path.join(ROOT, "logs")
+
+
+def snowflake(ms_after_epoch, low=0):
+    return str((ms_after_epoch << 22) | low)
+
+
+def message(ms, channel_id, author_id, username, content, *, attachments=(), reactions=(), stickers=(), discriminator="0"):
+    msg = {
+        "type": 0,
+        "content": content,
+        "mentions": [],
+        "mention_roles": [],
+        "attachments": list(attachments),
+        "embeds": [],
+        "timestamp": retriever.timestamp_from_snowflake(snowflake(ms)).isoformat().replace("+00:00", "+00:00"),
+        "edited_timestamp": None,
+        "flags": 0,
+        "components": [],
+        "id": snowflake(ms, 1),
+        "channel_id": channel_id,
+        "author": {
+            "id": author_id,
+            "username": username,
+            "avatar": None,
+            "discriminator": discriminator,
+            "public_flags": 0,
+            "global_name": username.title(),
+        },
+        "pinned": False,
+        "mention_everyone": False,
+        "tts": False,
+    }
+    if reactions:
+        msg["reactions"] = list(reactions)
+    if stickers:
+        msg["sticker_items"] = list(stickers)
+    return msg
+
+
+# Two channels, interleaved in time, so that a chronological export must merge them.
+DAY = 24 * 60 * 60 * 1000
+BASE = 9 * 365 * DAY  # roughly 2024
+GENERAL = "100000000000000001"
+RANDOM = "100000000000000002"
+
+MESSAGES = [
+    message(BASE + 1_000, GENERAL, "200000000000000001", "alice", "hello world"),
+    message(BASE + 2_000, RANDOM, "200000000000000002", "bob smith", "first in #random"),
+    message(
+        BASE + 3_000,
+        GENERAL,
+        "200000000000000002",
+        "bob smith",
+        "look at this <:forsenScoots:1053336389900582952> and <a:pepeD:400000000000000001>",
+        reactions=[
+            {"emoji": {"id": "1053336389900582952", "name": "forsenScoots", "animated": False}, "count": 2},
+            {"emoji": {"id": None, "name": "\U0001f44d"}, "count": 1},
+        ],
+    ),
+    message(
+        BASE + 4_000,
+        RANDOM,
+        "200000000000000001",
+        "alice",
+        "photo",
+        attachments=[
+            {
+                "id": "300000000000000001",
+                "filename": "IMG_0001.jpg",
+                "size": 123456,
+                "url": "https://cdn.discordapp.com/attachments/100000000000000002/300000000000000001/IMG_0001.jpg?ex=1&is=2&hm=3",
+                "proxy_url": "https://media.discordapp.net/attachments/100000000000000002/300000000000000001/IMG_0001.jpg",
+                "content_type": "image/jpeg",
+                "width": 640,
+                "height": 480,
+            }
+        ],
+    ),
+    message(BASE + 5_000, GENERAL, "200000000000000003", "Ünïcødé 名前", "非ASCII content — with an em dash and \"quotes\""),
+    message(
+        BASE + 6_000,
+        GENERAL,
+        "200000000000000001",
+        "alice",
+        "",
+        stickers=[{"id": "749054660769218631", "name": "Wave", "format_type": 3}],
+    ),
+    message(BASE + 7_000, RANDOM, "200000000000000002", "bob smith", "last one", discriminator="1234"),
+]
+
+
+def write_logs():
+    os.makedirs(LOGS, exist_ok=True)
+
+    # Exactly what write_worker produces: json.dumps with default separators and ensure_ascii.
+    lines = [json.dumps(m) for m in MESSAGES]
+    plain = "".join(f"{line}\n" for line in lines)
+    with open(os.path.join(LOGS, "sample.jsonl"), "w", encoding="utf-8") as fh:
+        fh.write(plain)
+
+    # A log with the kinds of damage iter_log tolerates: junk, a blank line, a non-dict, a
+    # dict without channel_id, a dict whose id is not an int, and a torn final line.
+    junk = [
+        lines[0],
+        "this is not json",
+        "",
+        json.dumps([1, 2, 3]),
+        json.dumps({"id": "5", "content": "no channel"}),
+        json.dumps({"id": "abc", "channel_id": GENERAL}),
+        lines[1],
+        lines[2][:40],
+    ]
+    with open(os.path.join(LOGS, "junk.jsonl"), "w", encoding="utf-8") as fh:
+        fh.write("\n".join(junk))  # no trailing newline: the last line is torn
+
+    # Single-frame zstd, as one uninterrupted run would write.
+    with open(os.path.join(LOGS, "sample.jsonl.zst"), "wb") as fh:
+        fh.write(zstd.compress(plain.encode("utf-8"), level=3))
+
+    # Two frames, as a run plus a top-up would write, then the second frame torn mid-way.
+    first = "".join(f"{line}\n" for line in lines[:4]).encode("utf-8")
+    second = "".join(f"{line}\n" for line in lines[4:]).encode("utf-8")
+    frames = zstd.compress(first, level=3) + zstd.compress(second, level=3)
+    with open(os.path.join(LOGS, "two_frames.jsonl.zst"), "wb") as fh:
+        fh.write(frames)
+    torn = zstd.compress(first, level=3) + zstd.compress(second, level=3)[:-20]
+    with open(os.path.join(LOGS, "truncated.jsonl.zst"), "wb") as fh:
+        fh.write(torn)
+
+    # Golden text rendering: what the txt format produced, one line per message, sorted the
+    # way the merged file was sorted. Channel names are unknown offline, so the id stands in.
+    text_lines = [retriever.parse_jsonmsg_to_text(m, m["channel_id"]) for m in MESSAGES]
+    text_lines.sort(key=retriever.merge_sort_key)
+    with open(os.path.join(LOGS, "sample.txt"), "w", encoding="utf-8") as fh:
+        fh.write("".join(f"{line}\n" for line in text_lines))
+
+
+if __name__ == "__main__":
+    write_logs()
+    print(f"fixtures written under {ROOT}")
