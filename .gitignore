@@ -1,5 +1,5 @@
 # Retrieved message logs (large; never commit)
-logs/
+/logs/
 
 # Deleter manifests: they record the content of deleted messages (sensitive; never commit)
 deleted_*.jsonl
@@ -14,18 +14,18 @@ deleted_*.jsonl
 .DS_Store
 
 # Access backoff and thread re-check schedule for top-ups (machine-local; safe to delete)
-.data/
+/.data/
 discord_log_*
 discordLog_*
 discord_topup_*
 
 # Downloaded emotes and stickers (thousands of small files; never commit)
-emotes/
-stickers/
+/emotes/
+/stickers/
 
 # Downloaded attachments, their compression spool, and recovery files (large; never commit)
-attachments/
-attachments_to_be_compressed/
+/attachments/
+/attachments_to_be_compressed/
 *.rescue.jsonl
 *.failed.jsonl
 *.index.jsonl

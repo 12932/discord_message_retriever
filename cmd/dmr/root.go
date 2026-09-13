@@ -121,18 +121,3 @@ func newAttachmentsCmd() *cobra.Command {
 	)
 	return parent
 }
-
-func newEmotesCmd() *cobra.Command {
-	parent := &cobra.Command{
-		Use:   "emotes",
-		Short: "Manage downloaded custom emotes and stickers",
-		RunE:  func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
-	}
-	parent.AddCommand(&cobra.Command{
-		Use:   "download <logfile>",
-		Short: "Download the emotes and stickers a log refers to (no token needed)",
-		Args:  cobra.ExactArgs(1),
-		RunE:  stub(),
-	})
-	return parent
-}

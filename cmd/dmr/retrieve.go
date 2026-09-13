@@ -13,6 +13,7 @@ import (
 
 	"github.com/12932/discord_message_retriever/internal/backoff"
 	"github.com/12932/discord_message_retriever/internal/discord"
+	"github.com/12932/discord_message_retriever/internal/emotes"
 	"github.com/12932/discord_message_retriever/internal/exclude"
 	"github.com/12932/discord_message_retriever/internal/retrieve"
 	"github.com/12932/discord_message_retriever/internal/snowflake"
@@ -68,6 +69,7 @@ func newRetrieveCmd() *cobra.Command {
 		outputDir  string
 		noCompress bool
 		excl       excludeFlags
+		emo        emoteFlags
 	)
 	cmd := &cobra.Command{
 		Use:   "retrieve <id> <guild|channel|dm>",
@@ -96,6 +98,9 @@ reads either form.`,
 				}
 				afterID = &parsed
 			}
+			if err := emo.validate(); err != nil {
+				return exitWith(1, err)
+			}
 
 			client, err := connectFunc(backoff.DefaultDataDir)
 			if err != nil {
@@ -107,6 +112,13 @@ reads either form.`,
 			defer stop()
 			progress := ui.NewProgress()
 
+			var pipelines []retrieve.Pipeline
+			var emotePool *emotes.Pool
+			if emo.enabled() {
+				emotePool = emo.newPool()
+				pipelines = append(pipelines, emotes.MessagePipeline{Pool: emotePool})
+			}
+
 			result, err := retrieve.Run(ctx, client, retrieve.Options{
 				ID:        id,
 				Kind:      kind,
@@ -114,13 +126,24 @@ reads either form.`,
 				OutputDir: outputDir,
 				Compress:  !noCompress,
 				Exclude:   excl.filter(),
+				Pipelines: pipelines,
 				Progress:  progress,
 			})
-			progress.Stop()
 			if err != nil {
+				progress.Stop()
+				if emotePool != nil {
+					emotePool.Abort()
+					emotePool.Close()
+				}
 				return exitWith(1, err)
 			}
-			return finishRetrieve(result)
+			var extras []string
+			emoteFailures := 0
+			if emotePool != nil {
+				extras, emoteFailures = finishEmotes(emotePool, result.Interrupted, progress, emo.emoteDir, emo.stickerDir)
+			}
+			progress.Stop()
+			return finishRetrieve(result, extras, emoteFailures)
 		},
 	}
 	cmd.Flags().StringVar(&after, "after", "",
@@ -128,22 +151,30 @@ reads either form.`,
 	cmd.Flags().StringVar(&outputDir, "output-dir", retrieve.DefaultLogDir,
 		"Directory to write the log into, created if needed. Pass '' to write to the working directory.")
 	cmd.Flags().BoolVar(&noCompress, "no-compress", false, "Write plain .jsonl instead of zstd-compressed .jsonl.zst")
+	emo.add(cmd)
 	excl.add(cmd)
 	return cmd
 }
 
-// finishRetrieve reports outputs and maps a Result onto the exit-code contract.
-func finishRetrieve(result retrieve.Result) error {
+// finishRetrieve reports outputs and maps a Result onto the exit-code contract. extras are
+// further artefact paths (emote and attachment directories) to report alongside the log.
+func finishRetrieve(result retrieve.Result, extras []string, emoteFailures int) error {
 	if result.WriterErr != nil {
 		return exitWith(1, fmt.Errorf("output was NOT written: the writer could not use %s: %w", result.LogPath, result.WriterErr))
 	}
 	// Reported before the failure exits below: a truncated or interrupted run still produced
 	// a file, and where it landed is exactly what you need to know then.
-	ui.ReportOutputs(result.Outputs())
+	ui.ReportOutputs(append(result.Outputs(), extras...))
 
 	if result.Interrupted {
 		slog.Warn("Interrupted - output is incomplete")
 		return exitWith(exitInterrupted, nil)
+	}
+	// Only failures reach here. A deleted emote (unavailable) or an unrecognised sticker
+	// format would answer the same on every future run, so failing the run for them would be
+	// an exit code nobody could ever clear.
+	if emoteFailures > 0 {
+		return exitWith(1, fmt.Errorf("%d emote/sticker download(s) failed. Re-run whenever suits, or point `dmr emotes download` at the log - these URLs never expire, so nothing was lost", emoteFailures))
 	}
 	if len(result.Truncated) > 0 {
 		return exitWith(1, fmt.Errorf("output is INCOMPLETE: %d of %d channel(s) could not be read to the end: %s",
