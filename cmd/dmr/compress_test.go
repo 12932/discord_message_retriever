@@ -72,3 +72,26 @@ func TestCompressRejectsAnUnknownEncoder(t *testing.T) {
 	var errOut bytes.Buffer
 	assert.Equal(t, 1, run([]string{"attachments", "compress", "--avif-encoder", "nope"}, &bytes.Buffer{}, &errOut))
 }
+
+func TestReindexThenVerifyOnALegacyStore(t *testing.T) {
+	dir := t.TempDir()
+	store := filepath.Join(dir, "attachments")
+	require.NoError(t, os.MkdirAll(store, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(store, "1000_300.avif"), []byte("avif"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(store, "1001_301.avif"), []byte("avif"), 0o644))
+
+	var errOut bytes.Buffer
+	require.Equal(t, 0, run([]string{"attachments", "reindex", "--attachment-dir", store}, &bytes.Buffer{}, &errOut))
+	assert.Contains(t, errOut.String(), "Recorded 2 pre-existing attachment(s)")
+	errOut.Reset()
+	require.Equal(t, 0, run([]string{"attachments", "verify", "--attachment-dir", store}, &bytes.Buffer{}, &errOut))
+	assert.Contains(t, errOut.String(), "Index and store agree")
+
+	// Plant an orphan blob: verify exits 1 and --list names it.
+	_, err := attachments.WriteBytes([]byte("orphan"), attachments.BlobPath(attachments.DigestOf([]byte("orphan")), ".bin", store))
+	require.NoError(t, err)
+	errOut.Reset()
+	assert.Equal(t, 1, run([]string{"attachments", "verify", "--attachment-dir", store, "--list"}, &bytes.Buffer{}, &errOut))
+	assert.Contains(t, errOut.String(), "Orphan blob (no index entry)")
+	assert.Contains(t, errOut.String(), "1 blob(s) have no index entry")
+}

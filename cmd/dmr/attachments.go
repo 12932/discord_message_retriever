@@ -127,20 +127,76 @@ func newAttachmentsCmd() *cobra.Command {
 	parent.AddCommand(
 		newAttachmentsRescueCmd(),
 		newAttachmentsCompressCmd(),
-		&cobra.Command{
-			Use:   "reindex",
-			Short: "Add index entries for legacy <message_id>_<attachment_id> files",
-			Args:  cobra.NoArgs,
-			RunE:  stub(),
-		},
-		&cobra.Command{
-			Use:   "verify",
-			Short: "Check that the attachment index and the blob store agree",
-			Args:  cobra.NoArgs,
-			RunE:  stub(),
-		},
+		newAttachmentsReindexCmd(),
+		newAttachmentsVerifyCmd(),
 	)
 	return parent
+}
+
+func newAttachmentsReindexCmd() *cobra.Command {
+	var dir string
+	cmd := &cobra.Command{
+		Use:   "reindex",
+		Short: "Add index entries for legacy <message_id>_<attachment_id> files",
+		Long: `Record pre-content-addressing attachments in the index so future runs know they are
+already stored. Files are left exactly where they are; nothing is moved, hashed or
+re-encoded. Idempotent.`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if _, err := attachments.ReindexLegacy(dir); err != nil {
+				return exitWith(1, err)
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&dir, "attachment-dir", attachments.DefaultDir, "Attachment directory to index")
+	return cmd
+}
+
+func newAttachmentsVerifyCmd() *cobra.Command {
+	var (
+		dir  string
+		list bool
+	)
+	cmd := &cobra.Command{
+		Use:   "verify",
+		Short: "Check that the attachment index and the blob store agree",
+		Long: `Cross-check the attachment index against the blob store. Reports blobs no index entry
+refers to (bytes intact, attribution lost - the residue of a crash between storing and
+recording) and entries whose blob is missing. Exits 1 when anything is inconsistent, so it
+can be run from cron.`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			report := attachments.VerifyStore(dir)
+			summary := fmt.Sprintf("%d index entr(ies) (%d pre-hashing), %d blob(s), %d awaiting compression", report.Entries, report.Legacy, report.Blobs, report.Spooled)
+			if report.Pending > 0 {
+				summary += fmt.Sprintf(" covering %d entr(ies)", report.Pending)
+			}
+			slog.Info(summary)
+			if list {
+				for _, path := range report.Orphans {
+					slog.Warn("Orphan blob (no index entry): " + path)
+				}
+				for _, rec := range report.Dangling {
+					slog.Warn(fmt.Sprintf("Dangling entry (blob missing): attachment %s of message %s", rec.AttachmentID, rec.MessageID))
+				}
+			}
+			if report.Consistent() {
+				slog.Info("Index and store agree")
+				return nil
+			}
+			if n := len(report.Orphans); n > 0 {
+				slog.Error(fmt.Sprintf("%d blob(s) have no index entry. The bytes are safe but nothing records which message they came from - the residue of a run that died between storing and recording.", n))
+			}
+			if n := len(report.Dangling); n > 0 {
+				slog.Error(fmt.Sprintf("%d index entr(ies) point at a blob that is not there. The index has outlived its store, or a line was torn by a crash mid-append.", n))
+			}
+			return exitWith(1, nil)
+		},
+	}
+	cmd.Flags().StringVar(&dir, "attachment-dir", attachments.DefaultDir, "Attachment directory to check")
+	cmd.Flags().BoolVar(&list, "list", false, "Print every orphan and dangling entry, not just the counts")
+	return cmd
 }
 
 func newAttachmentsRescueCmd() *cobra.Command {
