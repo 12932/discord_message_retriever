@@ -202,6 +202,10 @@ def write_attachments():
     out = os.path.join(ROOT, "attachments")
     os.makedirs(out, exist_ok=True)
     store = os.path.join(out, "store")
+    # The index and rescue writers append, so start clean to keep the generator idempotent.
+    for sidecar in (attachments.index_path(store), attachments.rescue_path(store), f"{store}.failed.jsonl"):
+        if os.path.exists(sidecar):
+            os.remove(sidecar)
     # The index: two stored records and one legacy record, as append() writes them.
     index = attachments.AttachmentIndex(attachments.index_path(store))
     index.append(attachments._index_record(

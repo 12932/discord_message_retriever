@@ -53,26 +53,3 @@ jobs:
           cache: true
       - name: build all targets
         run: make cross
-
-  # The Python job stays until the Go port replaces every command (Task 17 of the port).
-  python:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v5
-        with:
-          enable-cache: true
-
-      - name: Sync
-        run: uv sync --locked
-
-      - name: Lint
-        run: uv run ruff check .
-
-      - name: Format
-        run: uv run ruff format --check .
-
-      - name: Test
-        run: uv run pytest

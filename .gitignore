@@ -30,18 +30,8 @@ discord_topup_*
 *.failed.jsonl
 *.index.jsonl
 
-# Python
-__pycache__/
-*.py[cod]
-.venv/
-build/
-dist/
-*.egg-info/
-
-# Tooling caches
-.ruff_cache/
-.mypy_cache/
-.pytest_cache/
+# Build output
+/dist/
 
 # Secrets
 .env
