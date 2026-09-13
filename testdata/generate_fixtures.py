@@ -173,7 +173,30 @@ def write_data_dir():
     schedule.save()
 
 
+def write_identity():
+    """What client.py puts on the wire, for the Go identity package to match byte for byte.
+
+    The header order is captured from a real curl_cffi chrome146 session against a local
+    server (see the project history), so the Go client can replicate the Python tool's exact
+    wire shape rather than inventing its own.
+    """
+    from discord_message_retriever import client
+
+    out = os.path.join(ROOT, "identity")
+    os.makedirs(out, exist_ok=True)
+    with open(os.path.join(out, "super_properties_589089.b64"), "w", encoding="utf-8") as fh:
+        fh.write(client.build_super_properties(589089))
+    # build_headers with a fixed timezone, as an ordered list of pairs (None = dropped).
+    os.environ["TZ"] = "Australia/Sydney"
+    headers = client.build_headers(
+        "DELETE", "https://discord.com/api/v9/channels/100/messages/900", "TOKEN", "SUPER", "INSTALL", {"100": "77"}
+    )
+    with open(os.path.join(out, "build_headers_delete.json"), "w", encoding="utf-8") as fh:
+        json.dump([[k, v] for k, v in headers.items()], fh, indent=2)
+
+
 if __name__ == "__main__":
     write_logs()
     write_data_dir()
+    write_identity()
     print(f"fixtures written under {ROOT}")
