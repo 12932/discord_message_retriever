@@ -300,6 +300,8 @@ power cut or closed terminal cannot, so every run starts by sweeping `.staging/`
 spool of any `.part` over an hour old — far past any live writer, so a concurrent run's
 work in progress is never touched. The emote and sticker directories get the same sweep.
 
+A CDN `429` or `5xx` says nothing against the link, so it is retried up to ten times,
+waiting out `retry-after` when one is sent, all within the download's one-minute deadline.
 Download failures are recorded in `attachments.failed.jsonl`
 beside the directory as they happen and make the run exit 1 — but retry soon, before the
 links expire.

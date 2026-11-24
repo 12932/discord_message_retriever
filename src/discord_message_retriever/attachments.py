@@ -72,7 +72,7 @@ from alive_progress import alive_bar
 from loguru import logger
 from PIL import Image, ImageOps
 
-from discord_message_retriever import bounded
+from discord_message_retriever import bounded, throttle
 
 # Squoosh's "effort" slider counts the other way from Pillow's `speed`: effort 8 is
 # speed 2. Quality maps straight through. These are the settings validated by eye on
@@ -96,11 +96,13 @@ DOWNLOAD_CHUNK = 64 * 1024
 # sees the occasional transport-level blip - a DNS lookup that briefly fails, a reset
 # connection - that a moment's wait recovers; giving up after a single attempt turned
 # every one of those into a permanently lost attachment. Kept small and fast: this is for
-# absorbing a sub-second hiccup, not for waiting out a real outage - that is what the
-# refresh-and-retry in DownloadPool._tally is for, once these are exhausted.
+# absorbing a sub-second hiccup, not for waiting out a real outage.
 DOWNLOAD_MAX_ATTEMPTS = 3
 DOWNLOAD_RETRY_BASE = 1.0
-DOWNLOAD_RETRY_CAP = 8.0
+# A 429 or 5xx is the CDN saying "not now" about a URL that is still good, so it is retried
+# this many times. The cap is what lets all of them fit inside one bounded.Deadline.
+DOWNLOAD_STATUS_RETRIES = 10
+DOWNLOAD_RETRY_CAP = 5.0
 
 # Downloads are I/O, not CPU, so this is a socket count rather than a core count. Eight
 # concurrent fetches drain far faster than the rate-limited message walk produces work,
@@ -624,26 +626,35 @@ def _download(url, max_bytes):
     oversized attachment is abandoned partway rather than fully transferred first.
 
     Retries a transport-level failure - a dropped connection, a DNS lookup that briefly
-    fails - a few times with a short backoff before giving up. An HTTP error status (a
-    dead or invalid signed URL, most often) is not retried here: hitting the same URL
-    again cannot fix that, only a freshly signed one can.
+    fails - a few times with a short backoff before giving up, and a 429 or 5xx for longer,
+    waiting as long as `retry-after` asks. Any other error status (a dead or invalid signed
+    URL, most often) is not retried here: hitting the same URL again cannot fix that, only
+    a freshly signed one can.
     """
     # One wall-clock budget across every attempt and every retry pause: however the CDN
     # misbehaves, this call returns or raises within it (plus at most one read timeout).
     deadline = bounded.Deadline()
-    for attempt in range(1, DOWNLOAD_MAX_ATTEMPTS + 1):
+    for attempt in range(1, DOWNLOAD_STATUS_RETRIES + 2):
         deadline.check()
+        wait = min(DOWNLOAD_RETRY_BASE * 2 ** (attempt - 1), DOWNLOAD_RETRY_CAP)
         try:
             with (
                 httpx.Client(timeout=CDN_TIMEOUT, follow_redirects=True) as client,
                 client.stream("GET", url) as response,
             ):
-                response.raise_for_status()
-                return bounded.read_capped(response, max_bytes, deadline, DOWNLOAD_CHUNK)
+                if response.status_code != 429 and response.status_code < 500:
+                    response.raise_for_status()
+                    return bounded.read_capped(response, max_bytes, deadline, DOWNLOAD_CHUNK)
+                retry_after = throttle.retry_after_seconds(response.headers)
+                if retry_after > 0:
+                    wait = retry_after
+                # Out of retries, or told to wait past the deadline: the status is the failure.
+                if attempt > DOWNLOAD_STATUS_RETRIES or wait > deadline.remaining():
+                    response.raise_for_status()
         except httpx.TransportError:
-            if attempt == DOWNLOAD_MAX_ATTEMPTS:
+            if attempt >= DOWNLOAD_MAX_ATTEMPTS:
                 raise
-            bounded.pause(min(DOWNLOAD_RETRY_BASE * 2 ** (attempt - 1), DOWNLOAD_RETRY_CAP, max(deadline.remaining(), 0)))
+        bounded.pause(min(wait, max(deadline.remaining(), 0)))
 
 
 def _first_frame_png(source, stdin_bytes=None):

@@ -28,7 +28,7 @@ import httpx
 import pytest
 from PIL import Image
 
-from discord_message_retriever import attachments, retriever
+from discord_message_retriever import attachments, bounded, retriever
 
 from .conftest import blob_for, digest_for, make_image_bytes, paging_handler, read_log_text, refs_in, spool_for
 
@@ -74,15 +74,16 @@ def fetch_and_settle(single, outdir, settings, payload=None):
 
 
 class _FlakyResponse:
-    """A canned httpx response: streams `body`, or raises `status_error` first if given."""
+    """A canned httpx response: streams `body`, or raises for an error status first."""
 
-    def __init__(self, body=b"", status_error=None):
+    def __init__(self, body=b"", status_code=200, headers=None):
         self._body = body
-        self._status_error = status_error
+        self.status_code = status_code
+        self.headers = headers or {}
 
     def raise_for_status(self):
-        if self._status_error:
-            raise self._status_error
+        if self.status_code >= 400:
+            raise httpx.HTTPStatusError(str(self.status_code), request=None, response=None)
 
     def iter_bytes(self, chunk_size):
         yield self._body
@@ -122,10 +123,13 @@ def install_flaky_transport(monkeypatch, outcomes):
     _download builds a fresh client per attempt (real httpx has no notion of "retry a
     stream"), so this stands in for that: one entry of `outcomes` - a _FlakyResponse or an
     exception instance to raise as the connection attempt itself - is consumed per call.
-    Also stubs out the sleep between attempts so the retry tests run instantly.
+    Also stubs out the sleep between attempts so the retry tests run instantly, and
+    returns the list of waits it was asked for.
     """
-    monkeypatch.setattr(attachments.time, "sleep", lambda _seconds: None)
+    sleeps = []
+    monkeypatch.setattr(attachments.time, "sleep", sleeps.append)
     monkeypatch.setattr(attachments.httpx, "Client", lambda **kwargs: _FlakyClient(outcomes))
+    return sleeps
 
 
 @pytest.fixture
@@ -539,10 +543,37 @@ def test_download_does_not_retry_an_http_error_status(monkeypatch):
     Only one outcome is supplied; if _download retried anyway, the second attempt would
     raise IndexError from the exhausted list rather than the expected HTTPStatusError.
     """
-    status_error = httpx.HTTPStatusError("403 Forbidden", request=None, response=None)
-    install_flaky_transport(monkeypatch, [_FlakyResponse(status_error=status_error)])
+    install_flaky_transport(monkeypatch, [_FlakyResponse(status_code=403)])
     with pytest.raises(httpx.HTTPStatusError):
         attachments._download("https://cdn.discordapp.com/x", max_bytes=1000)
+
+
+def test_download_retries_a_cdn_429_or_5xx_then_succeeds(monkeypatch):
+    """A Cloudflare 502 or a rate limit says nothing against the URL, which is still good."""
+    sleeps = install_flaky_transport(
+        monkeypatch,
+        [_FlakyResponse(status_code=502), _FlakyResponse(status_code=429, headers={"retry-after": "7"}), _FlakyResponse(b"the bytes")],
+    )
+    assert attachments._download("https://cdn.discordapp.com/x", max_bytes=1000) == b"the bytes"
+    # Backoff when the CDN names no wait, its own number when it does.
+    assert sleeps == [attachments.DOWNLOAD_RETRY_BASE, 7.0]
+
+
+def test_download_gives_up_on_a_5xx_after_its_retries(monkeypatch):
+    outcomes = [_FlakyResponse(status_code=503) for _ in range(attachments.DOWNLOAD_STATUS_RETRIES + 1)]
+    sleeps = install_flaky_transport(monkeypatch, outcomes)
+    with pytest.raises(httpx.HTTPStatusError):
+        attachments._download("https://cdn.discordapp.com/x", max_bytes=1000)
+    assert outcomes == [], "every retry was spent"
+    assert len(sleeps) == attachments.DOWNLOAD_STATUS_RETRIES
+    assert sum(sleeps) < bounded.BASE_SECONDS, "or the deadline would cut the last retries off"
+
+
+def test_download_does_not_wait_out_a_retry_after_past_its_deadline(monkeypatch):
+    sleeps = install_flaky_transport(monkeypatch, [_FlakyResponse(status_code=429, headers={"retry-after": "3600"})])
+    with pytest.raises(httpx.HTTPStatusError):
+        attachments._download("https://cdn.discordapp.com/x", max_bytes=1000)
+    assert sleeps == []
 
 
 def test_video_is_skipped_without_ffmpeg(tmp_path, stub_download):
