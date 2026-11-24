@@ -577,6 +577,23 @@ def test_palette_image_with_transparency_keeps_alpha(tmp_path, settings, stub_do
         assert "A" in out.mode
 
 
+@pytest.mark.parametrize(("mode", "key"), [("RGB", (255, 0, 255)), ("L", 255)])
+def test_colour_key_transparency_becomes_alpha(mode, key, tmp_path, settings, stub_download):
+    """A tRNS chunk on an RGB or grey PNG names one colour as transparent, with no alpha channel."""
+    buffer = io.BytesIO()
+    image = Image.new(mode, (16, 16), key)
+    image.paste(0, (8, 0, 16, 16))
+    image.save(buffer, format="PNG", transparency=key)
+
+    single = job(filename="keyed.png")
+    stub_download({single["url"]: buffer.getvalue()})
+    fetch_and_settle(single, tmp_path / "att", settings)
+
+    with Image.open(blob_for(buffer.getvalue(), tmp_path / "att")) as out:
+        alpha = out.convert("RGBA").getchannel("A")
+        assert (alpha.getpixel((2, 8)), alpha.getpixel((13, 8))) == (0, 255)
+
+
 def test_sixteen_bit_grey_is_scaled_not_clipped(tmp_path, settings, stub_download):
     buffer = io.BytesIO()
     # Dark in 16 bits, but far above 255: clipping instead of scaling turns it white.

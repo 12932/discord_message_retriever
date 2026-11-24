@@ -687,11 +687,11 @@ def _normalise(image):
     if image.mode in ("I", "F"):
         # 32-bit pixels have no fixed range to scale from, so the original is kept instead.
         raise ValueError(f"cannot scale {image.mode} pixels to 8 bits")
+    if "transparency" in image.info or image.mode in ("PA", "LA"):
+        # A palette entry or PNG colour key marked transparent only survives as real alpha.
+        return image.convert("RGBA")
     if image.mode in ("RGB", "RGBA", "L"):
         return image
-    if image.mode in ("P", "PA", "LA"):
-        # Palette images may carry transparency, so widen to RGBA rather than RGB.
-        return image.convert("RGBA" if "transparency" in image.info or "A" in image.mode else "RGB")
     return image.convert("RGB")
 
 
