@@ -108,7 +108,7 @@ def test_state_round_trips_through_disk(tmp_path):
 
     reloaded = dormancy.ThreadSchedule.load(str(path))
 
-    assert reloaded.tracked() == {"900", "901"}
+    assert reloaded.wait_remaining("901", content_age=30 * DAY, now=1000) == 7 * DAY
     assert reloaded.due("900", content_age=30 * DAY, now=1000 + DAY) is False
     assert reloaded.due("900", content_age=30 * DAY, now=1000 + 8 * DAY) is True
 
@@ -136,5 +136,5 @@ def test_an_unusable_state_file_costs_a_slow_run_not_a_failed_one(tmp_path, cont
 
     state = dormancy.ThreadSchedule.load(str(data_dir))
 
-    assert state.tracked() == set()
+    assert state.wait_remaining("900", content_age=400 * DAY) is None
     assert state.due("900", content_age=400 * DAY) is True, "unusable state re-checks everything"

@@ -15,7 +15,7 @@ def lines_for(ids):
 
 
 def write_zstd(path, lines, frame_lines=10):
-    with logfile.open_log_writer(path, frame_lines=frame_lines) as writer:
+    with logfile.LogWriter(path, frame_lines=frame_lines) as writer:
         for line in lines:
             writer.write_line(line)
     return path
@@ -93,7 +93,7 @@ def test_archives_that_cannot_be_streamed_are_still_rejected(tmp_path, magic):
 
 def test_plain_name_writes_plain_text(tmp_path):
     path = tmp_path / "log.jsonl"
-    with logfile.open_log_writer(path) as writer:
+    with logfile.LogWriter(path) as writer:
         writer.write_line("a")
         writer.write_line("b")
     assert path.read_text() == "a\nb\n"
@@ -112,20 +112,20 @@ def test_an_existing_log_keeps_its_format_whatever_its_name(tmp_path):
     """A plain log named .zst stays plain; a zstd log named .jsonl stays zstd."""
     plain = tmp_path / "plain.jsonl.zst"
     plain.write_text("x\n")
-    with logfile.open_log_writer(plain) as writer:
+    with logfile.LogWriter(plain) as writer:
         writer.write_line("y")
     assert plain.read_text() == "x\ny\n"
 
     packed = tmp_path / "packed.jsonl"
     packed.write_bytes(zstd.compress(b"x\n"))
-    with logfile.open_log_writer(packed) as writer:
+    with logfile.LogWriter(packed) as writer:
         writer.write_line("y")
     assert read_log_text(packed) == "x\ny\n"
 
 
 def test_frames_also_close_on_size(tmp_path):
     path = tmp_path / "log.jsonl.zst"
-    with logfile.open_log_writer(path, frame_lines=10_000, frame_bytes=200) as writer:
+    with logfile.LogWriter(path, frame_lines=10_000, frame_bytes=200) as writer:
         for line in lines_for(range(20)):
             writer.write_line(line)
     assert frame_count(path) > 1

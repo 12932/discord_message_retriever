@@ -36,7 +36,6 @@ def test_the_schedule_widens_then_caps(tmp_path, refusals, expected_wait):
     for _ in range(refusals):
         wait = state.record_refusal("100", now=1000)
     assert wait == expected_wait
-    assert state.failures("100") == refusals
 
 
 def test_a_refused_channel_is_skipped_until_its_next_check(tmp_path):
@@ -53,19 +52,19 @@ def test_success_forgets_the_channel_outright(tmp_path):
     state = backoff.AccessBackoff(str(tmp_path / "s.json"))
     for _ in range(4):
         state.record_refusal("100", now=1000)
-    assert state.failures("100") == 4
+    assert state.due("100", now=1000) is False
 
     state.record_success("100")
 
-    assert state.failures("100") == 0
     assert state.due("100", now=1000) is True
-    assert "100" not in state.tracked()
+    assert state.wait_remaining("100") is None
+    assert state.record_refusal("100", now=1000) == 60 * 60, "the next refusal starts the schedule over"
 
 
 def test_success_on_an_untracked_channel_is_harmless(tmp_path):
     state = backoff.AccessBackoff(str(tmp_path / "s.json"))
     state.record_success("999")  # never failed; must not raise or create an entry
-    assert state.tracked() == set()
+    assert state.wait_remaining("999") is None
 
 
 def test_state_round_trips_through_disk(tmp_path):
@@ -87,8 +86,8 @@ def test_state_round_trips_through_disk(tmp_path):
 
     reloaded = backoff.AccessBackoff.load(str(tmp_path / "data"))
 
-    assert reloaded.failures("100") == 2
-    assert reloaded.failures("200") == 1
+    assert reloaded.wait_remaining("100", now=1000) == 3 * 3600
+    assert reloaded.wait_remaining("200", now=1000) == 3600
     assert reloaded.due("100", now=1000) is False
     assert reloaded.due("100", now=1000 + 3 * 3600) is True
 
@@ -116,7 +115,7 @@ def test_an_unusable_state_file_costs_a_slow_run_not_a_failed_one(tmp_path, cont
 
     state = backoff.AccessBackoff.load(str(data_dir))
 
-    assert state.tracked() == set()
+    assert state.wait_remaining("100") is None
     assert state.due("100") is True, "every channel is re-checked when state is unusable"
 
 

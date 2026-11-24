@@ -144,11 +144,3 @@ class AccessBackoff:
         # or hand-edited entry can reach here without one - and this module's whole promise
         # is that a damaged state file costs a slow run, never a crashed one.
         return entry.get("next_due", 0) - (now if now is not None else time.time())
-
-    def failures(self, channel_id):
-        """How many consecutive refusals `channel_id` has recorded."""
-        return self._entries.get(str(channel_id), {}).get("failures", 0)
-
-    def tracked(self):
-        """Every channel id currently under backoff."""
-        return set(self._entries)

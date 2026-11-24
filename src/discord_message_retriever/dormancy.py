@@ -144,7 +144,3 @@ class ThreadSchedule:
             return None
         now = now if now is not None else time.time()
         return entry["last_checked"] + recheck_interval(content_age) - now
-
-    def tracked(self):
-        """Every thread id the schedule has a record for."""
-        return set(self._entries)

@@ -51,11 +51,6 @@ def detect_compression(path):
     return None
 
 
-def is_zstd_name(path):
-    """Whether `path`'s name says it should hold zstd-compressed JSONL."""
-    return os.fspath(path).lower().endswith(ZSTD_SUFFIXES)
-
-
 def open_log(path, binary=False):
     """Open a log for reading, decompressing on the fly if it is zstd.
 
@@ -78,7 +73,7 @@ def holds_zstd(path):
             return detect_compression(path) == "zstd"
     except FileNotFoundError:
         pass
-    return is_zstd_name(path)
+    return os.fspath(path).lower().endswith(ZSTD_SUFFIXES)
 
 
 class LogWriter:
@@ -90,7 +85,6 @@ class LogWriter:
     """
 
     def __init__(self, path, frame_lines=FRAME_LINES, frame_bytes=FRAME_BYTES):
-        self.path = path
         self.compressed = holds_zstd(path)
         self._frame_lines = frame_lines
         self._frame_bytes = frame_bytes
@@ -314,12 +308,11 @@ def iter_lines(path):
 def iter_log(path):
     """Stream message dicts from a JSONL log, plain or zstd, skipping unparseable lines.
 
-    The streaming counterpart of load_log, for tools that do not need the whole log in
-    memory at once - a 1 GB log otherwise becomes several GB of parsed dicts. Same
-    tolerances: zstd is decompressed on the fly (other archives are rejected up front),
-    junk lines are skipped, and a torn final zstd frame ends the read early, because a
-    log cut off by an interrupted run is still perfectly usable, and dropping the line
-    the tear went through is the right recovery.
+    Streamed because a 1 GB log held whole becomes several GB of parsed dicts. zstd is
+    decompressed on the fly (other archives are rejected up front), junk lines are
+    skipped, and a torn final zstd frame ends the read early, because a log cut off by an
+    interrupted run is still perfectly usable, and dropping the line the tear went
+    through is the right recovery.
 
     A yielded message is guaranteed to be a dict whose "id" parses as an int and which
     carries a "channel_id" - every consumer sorts or keys on those, and one malformed
@@ -354,8 +347,8 @@ def iter_log(path):
 def load_log(path):
     """Parse a JSONL log into a list of message dicts, skipping unparseable lines.
 
-    For tools that genuinely need every message in hand, like the differ. Anything that
-    only needs a summary of the log should stream it instead - see scan_log.
+    Costs several times the log's size in memory, so anything that can work from a
+    stream should use iter_log or scan_log instead.
     """
     messages = list(iter_log(path))
     if not messages:
@@ -383,14 +376,6 @@ def scan_log(path):
         logger.error(f"No usable messages found in {path}")
         sys.exit(1)
     return count, latest
-
-
-def group_by_channel(messages):
-    """Map channel id -> {message id (int) -> message}, newest-wins on duplicates."""
-    channels = {}
-    for message in messages:
-        channels.setdefault(message["channel_id"], {})[int(message["id"])] = message
-    return channels
 
 
 def latest_by_channel(messages):
