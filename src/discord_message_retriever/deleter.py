@@ -311,7 +311,7 @@ def main():
             "erasure request. Previews by default; --confirm actually deletes."
         )
     )
-    parser.add_argument("logfile", help="JSONL log listing the messages to delete (uncompressed)")
+    parser.add_argument("logfile", help="JSONL log listing the messages to delete: plain .jsonl or zstd .jsonl.zst")
     parser.add_argument("user_ids", nargs="+", help="One or more author IDs to wipe")
     parser.add_argument(
         "--confirm",

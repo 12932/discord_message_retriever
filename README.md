@@ -6,7 +6,8 @@ It downloads in either text format, or json. json is MUCH more verbose, text is 
 
 json uses just under 1KB per message, whereas with text, it will usually be around 130-250 bytes.
 
-ZSTD(3) compresses the json really well, a 1GB json file will end up being about 40MB.
+JSON logs are written zstd(3)-compressed as `.jsonl.zst` by default, which shrinks them
+about 20x: a 1GB log ends up around 40-50MB. See [Compressed logs](#compressed-logs).
 
 # Setup
 
@@ -42,8 +43,8 @@ export DISCORD_TOKEN='another-token'   # overrides .env for this shell only
 
 ```sh
 uv run discord-message-retriever <id> <json|txt> <guild|channel|dm> \
-  [--after TIME] [--output-dir DIR] [--download-attachments] [--no-download-emotes] \
-  [--exclude-channel ID] [--exclude-name TEXT]
+  [--after TIME] [--output-dir DIR] [--no-zstd] [--download-attachments] \
+  [--no-download-emotes] [--exclude-channel ID] [--exclude-name TEXT]
 ```
 
 `--after` takes any of three forms:
@@ -79,7 +80,8 @@ uv run discord-message-retriever 1500000000000000011 json channel \
   --after 1380972639073472543 --download-attachments
 ```
 
-Logs are written to `logs/` as `discord_log_<id>_<name>_<timestamp>.<jsonl|txt>`. When a
+Logs are written to `logs/` as `discord_log_<id>_<name>_<timestamp>.<jsonl.zst|txt>`
+(`.jsonl` with `--no-zstd`). When a
 whole guild is retrieved in text format, the per-channel lines are merged and sorted into
 a single `discordLog_<id>_<name>_<timestamp>.txt` alongside it.
 
@@ -99,7 +101,7 @@ Every run ends by logging the absolute path and size of what it produced, so the
 guessing which of several dated files was the one just written:
 
 ```
-Log written (3.5 KiB): /home/you/archive/logs/discord_log_100_general_2026-07-28_07_58_26.jsonl
+Log written (3.5 KiB): /home/you/archive/logs/discord_log_100_general_2026-07-28_07_58_26.jsonl.zst
 ```
 
 That report is printed even when the run exits non-zero — a truncated or interrupted run
@@ -429,13 +431,35 @@ so an interrupted guild-wide txt run discards everything it retrieved. JSONL str
 disk as it arrives and has none of these problems. The plan is to remove txt output and
 replace it with a small extraction tool that renders text from an existing JSONL log.
 
-## TODO: native zstd(3) for the jsonl logs
+# Compressed logs
 
-Read and write the message logs as zstd-compressed JSONL (`.jsonl.zst`) instead of leaving
-compression to a manual 7-Zip pass afterwards. Level 3 shrinks a real log 21.8× at
-3+ GB/s, every reader already goes through `logfile.iter_log`, and appending frames keeps
-`topup --append` working. Investigated and judged very feasible — the findings, the
-verified crash-recovery story, and the concerns live in
+JSON logs are written as zstd-compressed JSONL (`.jsonl.zst`, level 3) by default. On a
+real log that is 21.8x smaller at over 3 GB/s, so there is no 7-Zip pass to remember
+afterwards. `--no-zstd` (on the retriever, and on `discord-log-topup --no-append`) writes
+plain `.jsonl` instead. Text output is never compressed.
+
+Every tool that reads a log - top-ups, the differ, the deleter, emote collection and
+`--spot` - takes plain or zstd alike. They go by the file's contents rather than its
+name, so older hand-made 7-Zip `.zst` archives, `.zstd` names and a misnamed file all
+read the same. A `.7z`, gzip or zip archive still has to be extracted first, and the tool
+says so: a file 7-Zip wrote in its own format stays a 7-Zip archive even when it is named
+`.zst`.
+
+A zstd log is a run of independent frames. The writer ends one every 1,000 lines or 4
+MiB, so a killed run loses at most the frame it was writing, and a top-up appends by
+adding frames after the existing ones. The log keeps whatever format it already has,
+whatever its name.
+
+Before appending, a top-up repairs a log an interrupted run left behind. Whatever an
+incomplete final frame still decodes to is re-compressed as a complete frame, and the
+fixed file replaces the original in one step, so no readable message is lost; the line
+the tear went through is the only one skipped, as with a plain log. This matters most
+for one-frame 7-Zip archives, where throwing away the incomplete frame would mean
+throwing away the whole log.
+
+Many small top-ups leave many small frames, each compressed on its own. The cost is
+slight, but `zstd -d log.jsonl.zst -c | zstd -3 -o compact.jsonl.zst` merges them back
+into one tight stream whenever you like. The design notes are in
 [ZSTD_FEASIBILITY_INVESTIGATION.md](ZSTD_FEASIBILITY_INVESTIGATION.md).
 
 # Emotes and stickers
@@ -529,7 +553,8 @@ uv run discord-log-topup logs/....jsonl --no-append            # snapshot; log u
 the cursor only advances if the new messages land where the next run will look for them.
 Run it again tomorrow and it fetches exactly what tomorrow added.
 
-`--no-append` writes a separate dated `logs/discord_topup_*.jsonl` instead and leaves your
+`--no-append` writes a separate dated `logs/discord_topup_*.jsonl.zst` (or `.jsonl` with
+`--no-zstd`) instead and leaves your
 log alone. Useful for a one-shot look at what is new, but it is a snapshot and not an
 archive: it records the channels that had something new and says *nothing at all* about
 the ones that did not. Point a later top-up at that snapshot and every quiet channel is
@@ -748,8 +773,8 @@ failure part way through — are reported as UNVERIFIED and their messages are *
 counted as missing, because "we lost access" and "the messages were deleted" are very
 different things. Edits are listed separately from deletions.
 
-Exits 1 when something is genuinely missing, so it can be run from cron. Input must be
-uncompressed JSONL; a compressed file is rejected with a clear message.
+Exits 1 when something is genuinely missing, so it can be run from cron. The log can be
+plain or zstd JSONL; a 7-Zip, gzip or zip archive is rejected with a clear message.
 
 # Deleting a user's messages
 

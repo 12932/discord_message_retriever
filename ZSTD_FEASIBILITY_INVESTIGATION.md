@@ -1,6 +1,6 @@
 # zstd for the JSONL logs — feasibility investigation
 
-*Investigated 2026-07-31. Not yet implemented; this document records the findings.*
+*Investigated 2026-07-31; implemented 2026-11-24 using the stdlib `compression.zstd` (Python 3.14), not `backports.zstd`. One finding changed in the implementation: a torn final frame is salvaged, not truncated. Its readable text is re-compressed as a complete frame, because a one-frame 7-Zip archive would otherwise lose everything. See the README's "Compressed logs" section for how it works now.*
 
 **Verdict: very feasible**, and the risky mechanics were verified against the real files in
 `logs/` rather than just reasoned about. The effort is a focused afternoon of work — roughly

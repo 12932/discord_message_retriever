@@ -199,7 +199,7 @@ def main():
     parser = argparse.ArgumentParser(
         description="Diff a JSONL Discord log against the guild as it is now, listing messages that have since disappeared."
     )
-    parser.add_argument("logfile", type=Path, help="Path to a .jsonl log (uncompressed)")
+    parser.add_argument("logfile", type=Path, help="Path to a log: plain .jsonl or zstd .jsonl.zst")
     parser.add_argument("--output", type=Path, help="Also write the report to this file")
     args = parser.parse_args()
 

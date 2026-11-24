@@ -52,7 +52,7 @@ import httpx
 from alive_progress import alive_bar
 from loguru import logger
 
-from . import attachments, envfile
+from . import attachments, envfile, logfile
 
 # The checkout this module runs from: what gets shipped to the instance, and where its .env lives.
 PROJECT_ROOT = envfile.PROJECT_ROOT
@@ -112,43 +112,42 @@ def build_jobs(outdir, log_paths, now=None, fetch_message=None):
     # messages and in several logs, and must be counted (and offered a live URL) once.
     jobs, skip_reason, stale = {}, {}, {}
     for log_path in log_paths:
-        with open(log_path, "rb") as handle:
-            for raw in handle:
-                # Cheap prefilter: most lines carry no attachments, and parsing a 500 MB
-                # log line by line just to find that out costs most of a minute.
-                if b'"attachments"' not in raw:
+        for raw in logfile.iter_lines(log_path):
+            # Cheap prefilter: most lines carry no attachments, and parsing a 500 MB
+            # log line by line just to find that out costs most of a minute.
+            if b'"attachments"' not in raw:
+                continue
+            try:
+                message = json.loads(raw)
+            except ValueError:
+                continue
+            for attachment in message.get("attachments") or []:
+                digest = digest_of_attachment.get(str(attachment.get("id")))
+                if not digest or digest in jobs:
                     continue
-                try:
-                    message = json.loads(raw)
-                except ValueError:
+                kind = attachments.classify(attachment)
+                if kind != "image":
+                    skip_reason[digest] = "video" if kind == "video" else "other"
                     continue
-                for attachment in message.get("attachments") or []:
-                    digest = digest_of_attachment.get(str(attachment.get("id")))
-                    if not digest or digest in jobs:
-                        continue
-                    kind = attachments.classify(attachment)
-                    if kind != "image":
-                        skip_reason[digest] = "video" if kind == "video" else "other"
-                        continue
-                    url = attachment.get("url") or ""
-                    expiry = url_expiry(url)
-                    if expiry is None or expiry < now + URL_MARGIN_SECONDS:
-                        # Another message may still carry a live URL for the same image.
-                        skip_reason.setdefault(digest, "expired")
-                        stale.setdefault(
-                            digest,
-                            {
-                                "message_id": str(message.get("id")),
-                                "channel_id": message.get("channel_id"),
-                                "attachment_id": str(attachment.get("id")),
-                                "filename": attachment.get("filename"),
-                                "url": url,
-                                "bytes": attachment.get("size"),
-                            },
-                        )
-                        continue
-                    jobs[digest] = {"sha256": digest, "url": url, "bytes": attachment.get("size")}
-                    skip_reason.pop(digest, None)
+                url = attachment.get("url") or ""
+                expiry = url_expiry(url)
+                if expiry is None or expiry < now + URL_MARGIN_SECONDS:
+                    # Another message may still carry a live URL for the same image.
+                    skip_reason.setdefault(digest, "expired")
+                    stale.setdefault(
+                        digest,
+                        {
+                            "message_id": str(message.get("id")),
+                            "channel_id": message.get("channel_id"),
+                            "attachment_id": str(attachment.get("id")),
+                            "filename": attachment.get("filename"),
+                            "url": url,
+                            "bytes": attachment.get("size"),
+                        },
+                    )
+                    continue
+                jobs[digest] = {"sha256": digest, "url": url, "bytes": attachment.get("size")}
+                skip_reason.pop(digest, None)
     if fetch_message:
         for digest, job in refresh_stale(stale, skip_reason, fetch_message, now):
             jobs[digest] = job

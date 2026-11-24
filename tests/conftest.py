@@ -19,7 +19,7 @@ import pytest
 from loguru import logger
 from PIL import Image
 
-from discord_message_retriever import attachments, emotes, envfile, retriever, throttle
+from discord_message_retriever import attachments, emotes, envfile, logfile, retriever, throttle
 
 
 @pytest.fixture(autouse=True)
@@ -134,6 +134,12 @@ def stub_fetch(monkeypatch):
 
     install.calls = calls
     return install
+
+
+def read_log_text(path):
+    """A log's full text, decompressed if it is zstd - new JSON logs are .jsonl.zst by default."""
+    with logfile.open_log(path) as fh:
+        return fh.read()
 
 
 def digest_for(payload):

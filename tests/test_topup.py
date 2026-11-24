@@ -14,6 +14,7 @@ from .conftest import (
     make_image_bytes,
     message,
     paging_handler,
+    read_log_text,
     snowflake_at,
     thread_object,
 )
@@ -664,7 +665,7 @@ def test_no_append_writes_only_the_new_messages(topup_api, monkeypatch, tmp_path
 
     produced = [p for p in (tmp_path / retriever.DEFAULT_LOG_DIR).iterdir() if p.name.startswith("discord_topup_")]
     assert len(produced) == 1
-    new_ids = [int(json.loads(line)["id"]) for line in produced[0].read_text().splitlines()]
+    new_ids = [int(json.loads(line)["id"]) for line in read_log_text(produced[0]).splitlines()]
     assert new_ids == list(range(1100, 1130))
     assert log.read_text().count("\n") == 100, "the source log must be left untouched"
 
@@ -746,6 +747,60 @@ def test_append_repairs_a_log_whose_final_line_has_no_newline(topup_api, monkeyp
 
     ids = [int(json.loads(line)["id"]) for line in log.read_text().splitlines()]
     assert ids == list(range(1000, 1130)), "every line parses; nothing was glued together"
+
+
+def write_zstd_log(tmp_path, messages, name="log.jsonl.zst"):
+    path = tmp_path / name
+    with logfile.open_log_writer(path, frame_lines=40) as writer:
+        for msg in messages:
+            writer.write_line(json.dumps(msg))
+    return path
+
+
+def test_topup_grows_a_zstd_log_in_place_as_new_frames(topup_api, monkeypatch, tmp_path):
+    log = write_zstd_log(tmp_path, LOGGED)
+    before = log.read_bytes()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["prog", str(log)])
+
+    assert run_topup() == 0
+
+    after = log.read_bytes()
+    assert after.startswith(before), "appending must add frames, not rewrite the existing ones"
+    assert logfile.detect_compression(log) == "zstd"
+    ids = [int(json.loads(line)["id"]) for line in read_log_text(log).splitlines()]
+    assert ids == list(range(1000, 1130))
+
+
+def test_topup_appends_after_cutting_a_torn_zstd_frame(topup_api, monkeypatch, tmp_path):
+    """A killed run leaves a half-written final frame. Appending after it would make the
+    new messages unreadable, so it is cut away and its messages are fetched again."""
+    log = write_zstd_log(tmp_path, LOGGED)
+    with log.open("rb+") as fh:
+        fh.truncate(log.stat().st_size - 10)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["prog", str(log)])
+
+    assert run_topup() == 0
+
+    ids = [int(json.loads(line)["id"]) for line in read_log_text(log).splitlines()]
+    # Frames hold 40 lines: the torn third frame (1080-1099) is gone, and the top-up
+    # re-fetches from 1079 onwards, so the log is whole again.
+    assert ids == list(range(1000, 1130))
+
+
+def test_no_append_writes_zstd_unless_told_not_to(topup_api, monkeypatch, tmp_path):
+    log = write_log(tmp_path, LOGGED)
+    monkeypatch.chdir(tmp_path)
+
+    monkeypatch.setattr("sys.argv", ["prog", str(log), "--no-append"])
+    assert run_topup() == 0
+    monkeypatch.setattr("sys.argv", ["prog", str(log), "--no-append", "--no-zstd"])
+    assert run_topup() == 0
+
+    names = sorted(p.name for p in (tmp_path / retriever.DEFAULT_LOG_DIR).iterdir() if p.name.startswith("discord_topup_"))
+    assert [n.rsplit(".", 2)[-2:] for n in names].count(["jsonl", "zst"]) == 1
+    assert sum(n.endswith(".jsonl") for n in names) == 1
 
 
 def test_nothing_new_leaves_no_file_behind(monkeypatch, tmp_path):
@@ -845,7 +900,7 @@ def test_new_channels_are_topped_up_by_default(monkeypatch, tmp_path):
 
     assert run_topup() == 0
     produced = [p for p in (tmp_path / retriever.DEFAULT_LOG_DIR).iterdir() if p.name.startswith("discord_topup_")]
-    ids = sorted(int(json.loads(line)["id"]) for line in produced[0].read_text().splitlines())
+    ids = sorted(int(json.loads(line)["id"]) for line in read_log_text(produced[0]).splitlines())
     assert ids == list(range(5000, 5003)), "the new channel's history arrives unprompted"
 
 
@@ -869,7 +924,7 @@ def test_new_threads_are_discovered_and_fetched(monkeypatch, tmp_path):
 
     assert run_topup() == 0
     produced = [p for p in (tmp_path / retriever.DEFAULT_LOG_DIR).iterdir() if p.name.startswith("discord_topup_")]
-    ids = sorted(int(json.loads(line)["id"]) for line in produced[0].read_text().splitlines())
+    ids = sorted(int(json.loads(line)["id"]) for line in read_log_text(produced[0]).splitlines())
     assert ids == list(range(7000, 7002))
 
 
@@ -885,7 +940,7 @@ def _topup_channels_written(tmp_path):
     produced = [p for p in log_dir.iterdir() if p.name.startswith("discord_topup_")]
     if not produced:
         return set()
-    return {json.loads(line)["channel_id"] for line in produced[0].read_text().splitlines()}
+    return {json.loads(line)["channel_id"] for line in read_log_text(produced[0]).splitlines()}
 
 
 def test_topup_excludes_a_channel_already_in_the_log(monkeypatch, tmp_path):

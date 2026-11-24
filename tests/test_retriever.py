@@ -7,9 +7,9 @@ import arrow
 import httpx
 import pytest
 
-from discord_message_retriever import retriever, throttle
+from discord_message_retriever import logfile, retriever, throttle
 
-from .conftest import message, paging_handler
+from .conftest import message, paging_handler, read_log_text
 
 # --- request layer: a failure must never look like an empty result -------------------
 
@@ -197,7 +197,11 @@ def test_writer_creates_no_file_when_nothing_written(tmp_path):
 
 
 def test_writer_failure_is_recorded_and_does_not_hang(tmp_path):
-    thread = threading.Thread(target=retriever.write_worker, args=["/nonexistent-dir/x/out.txt"], daemon=True)
+    # A file where the log's parent directory should be makes the write fail on every OS,
+    # without the test ever touching anything outside its own temporary directory.
+    blocker = tmp_path / "not-a-directory"
+    blocker.write_text("")
+    thread = threading.Thread(target=retriever.write_worker, args=[str(blocker / "out.txt")], daemon=True)
     thread.start()
     retriever.write_queue.put("dropped")
     retriever.stop_writer(thread)
@@ -790,7 +794,19 @@ def test_guild_run_writes_exactly_one_non_empty_file(guild_api, monkeypatch, tmp
     produced = list((tmp_path / retriever.DEFAULT_LOG_DIR).iterdir())
     assert len(produced) == 1, f"expected one output file, found {[p.name for p in produced]}"
     assert produced[0].stat().st_size > 0, "output file must not be empty"
-    assert len(produced[0].read_text().splitlines()) == 20, "both channels should be present"
+    assert len(read_log_text(produced[0]).splitlines()) == 20, "both channels should be present"
+
+
+@pytest.mark.parametrize(("flags", "suffix", "compressed"), [([], ".jsonl.zst", True), (["--no-zstd"], ".jsonl", False)])
+def test_json_logs_are_zstd_unless_told_not_to(guild_api, monkeypatch, tmp_path, flags, suffix, compressed):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["prog", "600000000000000005", "json", "guild", *flags])
+    assert run_main() == 0
+
+    (produced,) = (tmp_path / retriever.DEFAULT_LOG_DIR).iterdir()
+    assert produced.name.endswith(suffix)
+    assert (logfile.detect_compression(produced) == "zstd") is compressed
+    assert len(read_log_text(produced).splitlines()) == 20
 
 
 def test_output_dir_can_be_overridden(guild_api, monkeypatch, tmp_path):
@@ -817,7 +833,7 @@ def test_txt_guild_output_is_chronologically_sorted(guild_api, monkeypatch, tmp_
     monkeypatch.setattr("sys.argv", ["prog", "600000000000000005", "txt", "guild"])
     assert run_main() == 0
 
-    lines = next((tmp_path / retriever.DEFAULT_LOG_DIR).iterdir()).read_text().splitlines()
+    lines = read_log_text(next((tmp_path / retriever.DEFAULT_LOG_DIR).iterdir())).splitlines()
     stamps = [line.split("]")[0] for line in lines]
     assert stamps == sorted(stamps)
 
@@ -827,7 +843,7 @@ def test_json_guild_output_is_valid_jsonl(guild_api, monkeypatch, tmp_path):
     monkeypatch.setattr("sys.argv", ["prog", "600000000000000005", "json", "guild"])
     assert run_main() == 0
 
-    for line in next((tmp_path / retriever.DEFAULT_LOG_DIR).iterdir()).read_text().splitlines():
+    for line in read_log_text(next((tmp_path / retriever.DEFAULT_LOG_DIR).iterdir())).splitlines():
         assert "id" in json.loads(line)
 
 
@@ -909,7 +925,7 @@ def test_guild_run_includes_thread_messages(monkeypatch, tmp_path):
 
     assert run_main() == 0
     produced = next((tmp_path / retriever.DEFAULT_LOG_DIR).iterdir())
-    ids = {json.loads(line)["id"] for line in produced.read_text().splitlines()}
+    ids = {json.loads(line)["id"] for line in read_log_text(produced).splitlines()}
     assert ids == {str(i) for i in [*range(1000, 1005), *range(2000, 2003), *range(3000, 3002)]}
 
 
@@ -953,7 +969,7 @@ def test_guild_run_excludes_channels_by_id_and_name_with_their_threads(monkeypat
 
     assert run_main() == 0
     produced = next((tmp_path / retriever.DEFAULT_LOG_DIR).iterdir())
-    channels = {json.loads(line)["channel_id"] for line in produced.read_text().splitlines()}
+    channels = {json.loads(line)["channel_id"] for line in read_log_text(produced).splitlines()}
     assert channels == {"10", "901"}, "excluded channels and the thread under one of them are all skipped"
 
 
@@ -989,7 +1005,7 @@ def test_forum_content_is_reached_through_its_threads(monkeypatch, tmp_path):
 
     assert run_main() == 0
     produced = next((tmp_path / retriever.DEFAULT_LOG_DIR).iterdir())
-    ids = {json.loads(line)["id"] for line in produced.read_text().splitlines()}
+    ids = {json.loads(line)["id"] for line in read_log_text(produced).splitlines()}
     assert ids == {str(i) for i in range(3000, 3003)}
 
 
@@ -1023,7 +1039,7 @@ def test_channel_run_includes_its_own_threads_only(monkeypatch, tmp_path):
 
     assert run_main() == 0
     produced = next((tmp_path / retriever.DEFAULT_LOG_DIR).iterdir())
-    ids = {json.loads(line)["id"] for line in produced.read_text().splitlines()}
+    ids = {json.loads(line)["id"] for line in read_log_text(produced).splitlines()}
     assert ids == {str(i) for i in [*range(1000, 1003), *range(2000, 2002)]}
 
 
@@ -1048,7 +1064,7 @@ def test_failed_thread_listing_marks_the_run_incomplete(monkeypatch, tmp_path):
 
     assert run_main() == 1
     produced = next((tmp_path / retriever.DEFAULT_LOG_DIR).iterdir())
-    assert len(produced.read_text().splitlines()) == 3, "channel messages are still kept"
+    assert len(read_log_text(produced).splitlines()) == 3, "channel messages are still kept"
 
 
 def test_unnamed_group_dm_run_writes_a_log(monkeypatch, tmp_path):
@@ -1075,7 +1091,7 @@ def test_unnamed_group_dm_run_writes_a_log(monkeypatch, tmp_path):
 
     assert run_main() == 0
     produced = next((tmp_path / retriever.DEFAULT_LOG_DIR).iterdir())
-    assert len(produced.read_text().splitlines()) == 3
+    assert len(read_log_text(produced).splitlines()) == 3
     assert "alice" in produced.name
 
 

@@ -528,7 +528,7 @@ def build_summary(results, total_new, output_path, deferred=(), appending=False)
 
 def main():
     parser = argparse.ArgumentParser(description="Fetch Discord messages posted since an existing JSONL log was taken.")
-    parser.add_argument("logfile", help="Existing .jsonl log to top up from, and to grow in place (uncompressed)")
+    parser.add_argument("logfile", help="Existing log to top up from, and to grow in place: plain .jsonl or zstd .jsonl.zst")
     parser.add_argument(
         "--append",
         action=argparse.BooleanOptionalAction,
@@ -567,6 +567,8 @@ def main():
             f"Safe to delete; costs one slow run."
         ),
     )
+    # Only for --no-append's separate file: an appended log always keeps its own format.
+    retriever.add_zstd_argument(parser)
     attachments_module.add_arguments(parser)
     spot_module.add_spot_arguments(parser, with_log=False)
     emotes_module.add_arguments(parser)
@@ -642,11 +644,12 @@ def main():
         # has never seen and fetch its whole history from creation. Appending is what
         # keeps a chain of top-ups a chain rather than a pile to merge by hand.
         output_path = args.logfile
-        # An interrupted earlier run can leave the final line unterminated; appending
-        # straight onto it would glue the first new message to the fragment and lose both.
+        # An interrupted earlier run can leave the final line unterminated (or, in a zstd
+        # log, a torn final frame); appending straight onto it would lose the new messages.
+        # The writer then keeps the log's own format, plain or zstd, whatever its name.
         ensure_trailing_newline(output_path)
     else:
-        output_path = log_filename("discord_topup", guild_id or "log", guild_name, "jsonl")
+        output_path = log_filename("discord_topup", guild_id or "log", guild_name, retriever.jsonl_extension(args.no_zstd))
 
     writer_thread = threading.Thread(target=write_worker, args=[str(output_path)], daemon=True)
     writer_thread.start()

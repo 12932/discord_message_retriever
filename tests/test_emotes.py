@@ -8,6 +8,7 @@ import os
 import sys
 import threading
 import time
+from compression import zstd
 
 import httpx
 import pytest
@@ -914,11 +915,34 @@ def test_standalone_exits_one_when_a_download_fails(stub_fetch, tmp_path, monkey
     assert code == 1
 
 
-def test_standalone_rejects_a_compressed_log(tmp_path, monkeypatch):
-    compressed = tmp_path / "log.jsonl"
-    compressed.write_bytes(b"\x28\xb5\x2f\xfd" + b"whatever")
+def test_standalone_rejects_an_archive_it_cannot_stream(tmp_path, monkeypatch):
+    archive = tmp_path / "log.jsonl.7z"
+    archive.write_bytes(b"\x37\x7a\xbc\xaf\x27\x1c" + b"whatever")
 
-    assert run_cli(monkeypatch, ["discord-emote-download", str(compressed)]) == 1
+    assert run_cli(monkeypatch, ["discord-emote-download", str(archive)]) == 1
+
+
+def test_standalone_reads_a_zstd_log(stub_fetch, tmp_path, monkeypatch):
+    stub_fetch(all_payloads())
+    plain = write_log(tmp_path)
+    compressed = tmp_path / "log.jsonl.zst"
+    compressed.write_bytes(zstd.compress(plain.read_bytes()))
+    plain.unlink()
+
+    code = run_cli(
+        monkeypatch,
+        [
+            "discord-emote-download",
+            str(compressed),
+            "--emote-dir",
+            str(tmp_path / "emotes"),
+            "--sticker-dir",
+            str(tmp_path / "stickers"),
+        ],
+    )
+
+    assert code == 0
+    assert os.listdir(tmp_path / "emotes"), "the emotes in the zstd log must be collected"
 
 
 # --- end to end through the retriever -------------------------------------------------------

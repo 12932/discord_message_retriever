@@ -25,6 +25,7 @@ from discord_message_retriever import attachments as attachments_module
 from discord_message_retriever import client as client_module
 from discord_message_retriever import emotes as emotes_module
 from discord_message_retriever import exclude as exclude_module
+from discord_message_retriever import logfile as logfile_module
 from discord_message_retriever import throttle as throttle_module
 
 # Constants
@@ -715,6 +716,19 @@ def worker_filename(channel_or_guild_id, logname, extension, directory=DEFAULT_L
     return log_filename("discord_log", channel_or_guild_id, logname, extension, directory)
 
 
+def jsonl_extension(no_zstd=False):
+    """The extension a new JSONL log is written under: zstd-compressed unless asked otherwise."""
+    return "jsonl" if no_zstd else "jsonl.zst"
+
+
+def add_zstd_argument(parser):
+    parser.add_argument(
+        "--no-zstd",
+        action="store_true",
+        help="Write the JSONL log as plain .jsonl instead of zstd-compressed .jsonl.zst (about 20x smaller).",
+    )
+
+
 def ensure_parent_dir(path):
     """Create the directory `path` lives in, if it has one.
 
@@ -765,8 +779,9 @@ def write_worker(filename):
     """Append queued lines to `filename` until WRITE_SENTINEL arrives.
 
     The file is opened once, on the first line actually written, so a run that produces
-    no output leaves no empty file behind. The worker keeps draining the queue even after
-    a write failure, so a join() on the queue can never hang.
+    no output leaves no empty file behind. A `.zst` name (or an existing zstd log being
+    appended to) is written as zstd frames; anything else as plain text. The worker keeps
+    draining the queue even after a write failure, so a join() on the queue can never hang.
     """
     outfile = None
     failed = False
@@ -782,8 +797,8 @@ def write_worker(filename):
                 if outfile is None:
                     ensure_parent_dir(filename)
                     # Deliberately outlives this block; closed in the finally below.
-                    outfile = open(filename, "a+", encoding="utf-8")  # noqa: SIM115
-                outfile.write(f"{msg_to_write}\n")
+                    outfile = logfile_module.open_log_writer(filename)
+                outfile.write_line(msg_to_write)
             except OSError as exc:
                 logger.error(f"Write worker failed on {filename}, discarding output: {exc}")
                 failed = True
@@ -1061,6 +1076,7 @@ def main():
             f"Directory to write the log into, created if needed (default: {DEFAULT_LOG_DIR}). Pass '' to write to the working directory."
         ),
     )
+    add_zstd_argument(parser)
     attachments_module.add_arguments(parser)
     emotes_module.add_arguments(parser)
     exclude_module.add_arguments(parser)
@@ -1092,7 +1108,7 @@ def main():
             sys.exit(1)
         logger.info(f"Fetching only messages posted after {timestamp_from_snowflake(after_id):%Y-%m-%d %H:%M:%S} UTC")
 
-    file_extension = "jsonl" if is_json_format else "txt"
+    file_extension = jsonl_extension(args.no_zstd) if is_json_format else "txt"
 
     # Listings that could not be completed; reported at the end so the run cannot claim
     # to be a full archive when threads may be missing from it.

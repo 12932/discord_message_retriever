@@ -30,7 +30,7 @@ from PIL import Image
 
 from discord_message_retriever import attachments, retriever
 
-from .conftest import blob_for, digest_for, make_image_bytes, paging_handler, refs_in, spool_for
+from .conftest import blob_for, digest_for, make_image_bytes, paging_handler, read_log_text, refs_in, spool_for
 
 # Any large photo will do. BENCHMARK_IMAGE points it somewhere else; the repo-root default
 # is only a convenience, is gitignored, and the benchmark skips when it is not there.
@@ -1470,9 +1470,9 @@ def test_retriever_end_to_end_writes_log_and_attachments(tmp_path, monkeypatch, 
     )
     assert code == 0
 
-    logs = list(tmp_path.glob(f"{retriever.DEFAULT_LOG_DIR}/discord_log_100_*.jsonl"))
+    logs = list(tmp_path.glob(f"{retriever.DEFAULT_LOG_DIR}/discord_log_100_*.jsonl.zst"))
     assert len(logs) == 1
-    assert len(logs[0].read_text(encoding="utf-8").strip().splitlines()) == 2
+    assert len(read_log_text(logs[0]).strip().splitlines()) == 2
 
     outdir = tmp_path / attachments.DEFAULT_ATTACHMENT_DIR
     # The image was transcoded; the video was skipped for want of ffmpeg, not failed.
