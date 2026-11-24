@@ -254,14 +254,8 @@ def retry_delay(response, attempt):
     The server's number is honoured even when it exceeds our own backoff cap: sleeping
     shorter than asked just spends another attempt on a guaranteed 429.
     """
-    for header in ("retry-after", "x-ratelimit-reset-after"):
-        value = response.headers.get(header)
-        if value:
-            try:
-                return min(float(value), MAX_SERVER_DELAY)
-            except ValueError:
-                pass
-    return backoff_delay(attempt)
+    asked = throttle_module.retry_after_seconds(response.headers)
+    return min(asked, MAX_SERVER_DELAY) if asked else backoff_delay(attempt)
 
 
 def backoff_delay(attempt):

@@ -24,6 +24,7 @@ from alive_progress import alive_bar
 from loguru import logger
 
 from discord_message_retriever import retriever
+from discord_message_retriever.cli import entry_point
 from discord_message_retriever.logfile import iter_log
 from discord_message_retriever.retriever import (
     DISCORD_API_ENDPOINT,
@@ -281,6 +282,7 @@ def build_summary(counts, manifest_path):
     return out
 
 
+@entry_point
 def main():
     parser = argparse.ArgumentParser(
         description=(

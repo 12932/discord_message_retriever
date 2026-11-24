@@ -55,6 +55,13 @@ def test_server_advice_beyond_our_backoff_cap_is_honoured():
     assert retriever.retry_delay(response, attempt=1) == 300.0
 
 
+@pytest.mark.parametrize("garbage", ["nan", "-1", "soon"])
+def test_a_retry_after_that_is_not_a_wait_falls_back_to_our_own_backoff(garbage):
+    """time.sleep raises on NaN and on a negative number, which would end the run."""
+    response = httpx.Response(429, headers={"retry-after": garbage})
+    assert retriever.retry_delay(response, attempt=1) == retriever.backoff_delay(1)
+
+
 def test_server_advice_is_still_bounded():
     """A garbage or hostile retry-after header must not park a run for hours."""
     response = httpx.Response(429, headers={"retry-after": "999999"})
