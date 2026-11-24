@@ -1364,6 +1364,7 @@ def test_retriever_interrupt_saves_attachment_jobs(monkeypatch, tmp_path):
         after_id=None,
         pipeline=None,
         emote_pipeline=None,
+        description=None,
     ):
         pipeline.submit([saved])
         raise KeyboardInterrupt

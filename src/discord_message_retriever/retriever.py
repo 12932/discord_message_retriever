@@ -2,6 +2,7 @@ import argparse
 import atexit
 import contextlib
 import datetime
+import itertools
 import json
 import os
 import queue
@@ -420,6 +421,8 @@ class ThreadSummary(NamedTuple):
     # so a thread can be excluded along with its parent - skip a forum channel and its
     # posts, which *are* threads, go with it - without a second lookup.
     parent_id: str | None = None
+    # Carried so a thread never has to be asked for by id just to learn what it is called.
+    name: str | None = None
 
 
 def _thread_summary(thread):
@@ -430,6 +433,7 @@ def _thread_summary(thread):
         _parse_snowflake(thread.get("last_message_id")),
         declared is None or declared in THREAD_TYPES,
         str(parent) if parent is not None else None,
+        thread.get("name"),
     )
 
 
@@ -560,31 +564,6 @@ def get_message_count(channel_id, channel_type, guild_id=None, min_id=None):
     return data.get("total_results", 0) if data else None
 
 
-def get_first_message_id(channel_id, after_id=None):
-    """Cursor positioned just before the first message we want from this channel.
-
-    With after_id this is the first message past that cursor; without it, the channel id
-    minus one is a snowflake predating every message in the channel. Returns None only
-    when the channel is inaccessible or genuinely empty.
-    """
-    url = f"{DISCORD_API_ENDPOINT}/channels/{channel_id}/messages?limit={MSG_LIMIT}"
-    # Explicitly against None: zero is a legitimate cursor meaning "older than any
-    # message", which is what a pre-2015 --after clamps to.
-    if after_id is not None:
-        url += f"&after={after_id}"
-    else:
-        url += f"&after={int(channel_id) - 1}"
-
-    try:
-        messages = request_api_data(url)
-    except DiscordAccessError:
-        return None
-
-    # Discord returns the messages closest to the cursor, newest first, so the last
-    # entry is the oldest one we want; step back by one to make the cursor exclusive.
-    return int(messages[-1].get("id", 0)) - 1 if messages else None
-
-
 def remember_guild(channel_id, guild_id):
     """Note which guild a channel belongs to, for the Referer on later requests about it."""
     if channel_id and guild_id:
@@ -665,6 +644,23 @@ def describe_channel_object(data):
         names = ", ".join(r.get("username", "Unknown User") for r in recipients)
         return ChannelDescription(data.get("name") or names or "Unknown User", 1, None, last_message_id)
     return ChannelDescription(data.get("name") or "Unknown Channel", 0, data.get("guild_id"), last_message_id)
+
+
+def describe_listed(guild_id, channels=(), threads=()):
+    """{channel id: ChannelDescription} for channel objects and ThreadSummary records in hand.
+
+    The guild and thread listings already carry every field a description needs, so
+    nothing they returned has to be asked for again by id - which used to be one request
+    per channel and thread, on every run.
+    """
+    described = {}
+    for channel in channels:
+        if channel.get("id"):
+            described[str(channel["id"])] = describe_channel_object({**channel, "guild_id": guild_id or channel.get("guild_id")})
+    for thread in threads:
+        remember_guild(thread.id, guild_id)
+        described[thread.id] = ChannelDescription(thread.name or "Unknown Channel", 0, guild_id, thread.last_message_id)
+    return described
 
 
 def describe_channel(channel_id):
@@ -929,7 +925,7 @@ def parse_after(text):
 def iter_message_pages(channel_id, after_id, until_id=None):
     """Walk a channel forwards from `after_id`, yielding pages oldest-first.
 
-    Stops when the channel runs out, or once `until_id` is passed if one is given.
+    Stops when the channel runs out, or once `until_id` is reached if one is given.
     Errors propagate as DiscordApiError / DiscordAccessError: what a failure means
     depends on the caller, so this deliberately does not decide.
     """
@@ -940,6 +936,9 @@ def iter_message_pages(channel_id, after_id, until_id=None):
         page = request_api_data(url)
         if not page:
             return
+        # Discord fills a page whenever it can, so a short one is the end of the channel.
+        # Asking again to be told so cost one request per channel and thread, every run.
+        last_page = len(page) < MSG_LIMIT
 
         page.reverse()  # Discord returns newest-first; callers want chronological
 
@@ -954,7 +953,7 @@ def iter_message_pages(channel_id, after_id, until_id=None):
 
         reached_bound = False
         if until_id is not None:
-            reached_bound = any(i > until_id for i in ids)
+            reached_bound = any(i >= until_id for i in ids)
             # Id-less messages are dropped here: a bounded caller compares by id and
             # could do nothing with them anyway.
             page = [m for m in page if m.get("id") and int(m["id"]) <= until_id]
@@ -969,7 +968,7 @@ def iter_message_pages(channel_id, after_id, until_id=None):
             cursor = advanced
             yield page
 
-        if reached_bound:
+        if reached_bound or last_page:
             return
 
 
@@ -980,6 +979,7 @@ def fetch_messages(
     after_id=None,
     pipeline=None,
     emote_pipeline=None,
+    description=None,
 ):
     """Retrieve one channel. Returns True if the channel was read to the end.
 
@@ -996,40 +996,50 @@ def fetch_messages(
     `emote_pipeline` is an EmotePool when emotes and stickers are wanted. It rides along
     with the walk for tidiness rather than urgency - those URLs are unsigned and never
     expire, so unlike the attachments there is nothing to outrun.
+
+    `description` is the channel's ChannelDescription when a listing already supplied
+    one; without it the channel is asked for, once it is known to hold something.
     """
+    # Explicitly against None: zero is a legitimate cursor meaning "older than any
+    # message", which is what a pre-2015 --after clamps to. With no cursor, the channel
+    # id minus one is a snowflake predating every message in the channel.
+    cursor = after_id if after_id is not None else int(channel_id) - 1
+    pages = iter_message_pages(channel_id, cursor)
+
+    # The first page comes before anything else is asked about the channel. Most threads
+    # are short or empty, and for those this one request is the whole job: no access and
+    # nothing in range are both settled here, and a short page is its own exact count.
     try:
-        first_message_id = get_first_message_id(channel_id, after_id)
+        first_page = next(pages, None)
+    except DiscordAccessError as exc:
+        logger.warning(f"No access to channel {channel_id}, skipping it ({exc})")
+        return True
     except DiscordApiError as exc:
         logger.error(f"Could not start channel {channel_id}: {exc}")
         return False
 
-    if not first_message_id:
-        logger.warning(f"Couldn't get first message of channel {channel_id}. (Our current roles likely don't allow access to it)")
+    channel_name, is_dm, guild_id, _ = description or describe_channel(channel_id)
+    if first_page is None:
+        logger.info(f"No messages found in #{channel_name} for the requested range.")
         return True
 
-    # One request for name, DM-ness and guild id together, rather than three.
-    channel_name, is_dm, guild_id, _ = describe_channel(channel_id)
-    # Without a guild there is no guild-search endpoint to ask, so do not invent a
-    # /guilds/None/... URL - the top-up planner has the same guard.
-    if is_dm or guild_id:
-        total_message_count = get_message_count(
-            channel_id,
-            "DM" if is_dm else "channel",
-            None if is_dm else guild_id,
-            after_id,
-        )
+    if len(first_page) < MSG_LIMIT:
+        total_message_count = len(first_page)
+    elif is_dm or guild_id:
+        # Only a channel with more than one page is worth a search to size its bar. The
+        # search endpoint is the most tightly rate-limited one there is, and it needs
+        # permissions plain message listing does not, so an unavailable count is normal.
+        # It drives the progress bar and nothing else - it never decides what is read.
+        total_message_count = get_message_count(channel_id, "DM" if is_dm else "channel", None if is_dm else guild_id, after_id)
+        if not total_message_count:
+            logger.info(f"Message count unavailable for #{channel_name} (search may be restricted); progress will be unbounded")
     else:
+        # Without a guild there is no guild-search endpoint to ask, so do not invent a
+        # /guilds/None/... URL - the top-up planner has the same guard.
         total_message_count = None
-
-    # The search endpoint needs permissions that plain message listing does not, so an
-    # unavailable count is normal. It drives the progress bar and nothing else - it must
-    # never decide whether a channel gets read.
-    if not total_message_count:
-        logger.info(f"Message count unavailable for #{channel_name} (search may be restricted); progress will be unbounded")
 
     total_processed = 0
 
-    # after_time already seeded first_message_id; from here we only follow the cursor.
     with (
         alive_bar(total=total_message_count or None) as bar,
         pipeline.report_to(bar) if pipeline else contextlib.nullcontext(),
@@ -1039,7 +1049,9 @@ def fetch_messages(
         emote_pipeline.report_to(bar, text=pipeline is None) if emote_pipeline else contextlib.nullcontext(),
     ):
         try:
-            for page in iter_message_pages(channel_id, first_message_id):
+            for page in itertools.chain([first_page], pages):
+                if writer_failed.is_set():
+                    return False  # nothing fetched from here on could be kept
                 total_processed += len(page)
                 bar(len(page))
 
@@ -1069,9 +1081,6 @@ def fetch_messages(
         except DiscordApiError as exc:
             logger.error(f"Channel {channel_id} truncated after {total_processed} messages: {exc}")
             return False
-
-    if not total_processed:
-        logger.info(f"No messages found in #{channel_name} for the requested range.")
 
     return True
 
@@ -1312,6 +1321,7 @@ def main():
         if threads:
             logger.info(f"Found {len(threads)} thread(s) to archive")
         channel_ids += [t.id for t in threads]
+        descriptions = describe_listed(channel_or_guild_id, guild_channels, threads)
     elif id_type in ["channel", "dm"]:
         channel = get_channel(channel_or_guild_id)
         guild_name, is_dm, channel_guild_id, _ = describe_channel_object(channel)
@@ -1323,11 +1333,13 @@ def main():
             channel_ids = []
         else:
             channel_ids = [channel_or_guild_id]
+        threads = []
         if not is_dm and channel_type in THREAD_PARENT_TYPES:
             threads, thread_failures = collect_threads(channel_guild_id, [channel], parent_id=channel_or_guild_id)
             if threads:
                 logger.info(f"Found {len(threads)} thread(s) to archive")
             channel_ids += [t.id for t in threads]
+        descriptions = describe_listed(channel_guild_id, [channel] if channel else [], threads)
     else:
         logger.error("Invalid channel type (must be guild, channel, or dm)")
         sys.exit(1)
@@ -1362,6 +1374,7 @@ def main():
                 after_id,
                 pipeline=pipeline,
                 emote_pipeline=emote_pipeline,
+                description=descriptions.get(str(channel_id)),
             ):
                 truncated_channels.append(channel_id)
         completed = True

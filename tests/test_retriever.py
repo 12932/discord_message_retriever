@@ -145,13 +145,11 @@ def test_truncated_channel_reports_failure(mock_api):
             return httpx.Response(200, json={"name": "general", "guild_id": "1"})
         state["page"] += 1
         if state["page"] == 1:
-            return httpx.Response(200, json=[{"id": "300"}])
-        if state["page"] == 2:
             return httpx.Response(200, json=[message(i) for i in range(400, 300, -1)])
         return httpx.Response(503)
 
     mock_api(handler)
-    assert retriever.fetch_messages("999", json_format=True) is False
+    assert retriever.fetch_messages("100", json_format=True) is False
     assert retriever.write_queue.qsize() == 100, "partial results should still be kept"
 
 
@@ -663,8 +661,52 @@ def test_search_403_still_reads_the_channel(mock_api):
 
 
 def test_single_message_channel_is_not_skipped(mock_api):
-    mock_api(lambda request: httpx.Response(200, json=[{"id": "500"}]))
-    assert retriever.get_first_message_id("100") == 499
+    mock_api(paging_handler([message(500)]))
+    assert retriever.fetch_messages("100", json_format=True) is True
+    assert retriever.write_queue.qsize() == 1
+
+
+GENERAL = retriever.ChannelDescription("general", 0, "1", None)
+
+
+def requests_made(mock_api, live, **handler_options):
+    """Fetch channel 100 from a fake holding `live`, returning the URLs it was asked for."""
+    urls = []
+    pager = paging_handler(live, **handler_options)
+
+    def handler(request):
+        urls.append(str(request.url))
+        return pager(request)
+
+    mock_api(handler)
+    assert retriever.fetch_messages("100", json_format=True, description=GENERAL) is True
+    return urls
+
+
+@pytest.mark.parametrize("held", [0, 1, 99])
+def test_a_channel_shorter_than_a_page_costs_one_request(mock_api, held):
+    """Most threads in a guild are short or empty, and a guild holds thousands of them.
+
+    Each used to cost five requests: its first page twice, its own channel object, a
+    search that only sized the progress bar, and a last page asked for just to be told
+    there was nothing on it. The search is the most tightly rate-limited endpoint there
+    is, so that one alone turned a twenty-minute archive into hours.
+    """
+    urls = requests_made(mock_api, [message(1000 + i) for i in range(held)])
+    assert len(urls) == 1 and "/messages?" in urls[0]
+    assert retriever.write_queue.qsize() == held
+
+
+def test_a_channel_we_cannot_read_costs_one_request(mock_api):
+    assert len(requests_made(mock_api, [message(1000)], denied=("100",))) == 1
+    assert retriever.write_queue.qsize() == 0
+
+
+def test_only_a_channel_longer_than_a_page_is_searched_to_size_its_bar(mock_api):
+    urls = requests_made(mock_api, [message(1000 + i) for i in range(250)])
+    assert sum("/messages/search" in u for u in urls) == 1
+    assert sum("/messages?" in u for u in urls) == 3, "100 + 100 + 50, and no page asked for after the short one"
+    assert retriever.write_queue.qsize() == 250
 
 
 # --- parsing --after ------------------------------------------------------------------
@@ -756,18 +798,18 @@ def test_after_seeds_the_cursor_and_never_duplicates_the_param(mock_api):
             return httpx.Response(200, json={"total_results": 10})
         if "/messages" not in url:
             return httpx.Response(200, json={"name": "general", "guild_id": "1"})
-        if f"limit={retriever.MSG_LIMIT}&after=" in url:
-            return httpx.Response(200, json=[{"id": "9000"}])
-        if "after=8999" in url:
-            return httpx.Response(200, json=[message(9200), message(9100)])
-        return httpx.Response(200, json=[])
+        if f"after={seed}&" in url:
+            return httpx.Response(200, json=[message(seed + i) for i in range(retriever.MSG_LIMIT, 0, -1)])
+        return httpx.Response(200, json=[message(seed + 500)])
 
+    seed = retriever.parse_after("2024-01-01")
     mock_api(handler)
-    retriever.fetch_messages("100", json_format=True, after_id=retriever.parse_after("2024-01-01"))
+    retriever.fetch_messages("100", json_format=True, after_id=seed)
 
     pages = [u for u in urls if "/messages?" in u and "search" not in u]
     assert all(u.count("after=") == 1 for u in pages), "duplicate after= breaks pagination"
-    assert any("after=9200" in u for u in pages), "cursor must advance past the seed"
+    assert f"after={seed}&" in pages[0], "the walk starts at the cursor itself"
+    assert f"after={seed + retriever.MSG_LIMIT}&" in pages[1], "and advances past the newest message it was given"
 
 
 # --- end to end through main() -------------------------------------------------------
