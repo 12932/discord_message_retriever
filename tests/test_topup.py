@@ -17,6 +17,7 @@ from discord_message_retriever import attachments, dormancy, emotes, logfile, re
 
 from .conftest import (
     blob_for,
+    exit_code,
     make_image_bytes,
     message,
     paging_handler,
@@ -380,10 +381,9 @@ def test_end_to_end_idle_run_never_touches_the_search(monkeypatch, tmp_path):
     handler, searched = searching_handler(with_guild_name)
     install_topup_client(monkeypatch, handler)
     log = write_log(tmp_path, LOGGED)
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", str(log)])
 
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
     assert searched == []
 
 
@@ -487,10 +487,9 @@ def test_topping_up_a_one_channel_log_stays_inside_that_channel(monkeypatch, tmp
     """
     install_topup_client(monkeypatch, guild_with_three_channels())
     log = write_log(tmp_path, LOGGED, name="discord_log_100_general_2026-01-01_00_00_00.jsonl")
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", str(log)])
 
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
     channels = {json.loads(line)["channel_id"] for line in read_log_text(log).splitlines()}
     assert channels == {"100", "150"}, "the channel and its thread, and nothing else in the guild"
 
@@ -500,10 +499,9 @@ def test_a_guild_log_still_discovers_the_whole_guild(monkeypatch, tmp_path, name
     """Named for the guild, or renamed so the name says nothing, a log covers the guild."""
     install_topup_client(monkeypatch, guild_with_three_channels())
     log = write_log(tmp_path, LOGGED, name=name)
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", str(log)])
 
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
     channels = {json.loads(line)["channel_id"] for line in read_log_text(log).splitlines()}
     assert channels == {"100", "150", "200", "300"}
 
@@ -515,10 +513,9 @@ def test_planning_asks_nothing_about_a_channel_the_listings_described(monkeypatc
     urls = []
     install_topup_client(monkeypatch, guild_with_three_channels(urls))
     log = write_log(tmp_path, LOGGED, name="discord_log_1_TestGuild_2026-01-01_00_00_00.jsonl")
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", str(log)])
 
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
     described = [u for u in urls if re.search(r"/channels/\d+$", u)]
     assert described == ["https://discord.com/api/v9/channels/100"], "only the one lookup that finds the guild"
     assert not any(re.search(r"/guilds/\d+$", u) for u in urls), "the guild's name is only needed by --no-append"
@@ -551,14 +548,6 @@ def topup_api_nothing_new(monkeypatch):
     install_topup_client(monkeypatch, handler)
 
 
-def run_topup():
-    try:
-        topup.main()
-    except SystemExit as exc:
-        return exc.code or 0
-    return 0
-
-
 def test_data_dir_is_forwarded_to_the_client_identity(monkeypatch, tmp_path):
     """--data-dir moves the request identity and cookies too, not only the backoff and
     schedule, so every piece of machine-local state relocates together."""
@@ -574,10 +563,9 @@ def test_data_dir_is_forwarded_to_the_client_identity(monkeypatch, tmp_path):
     monkeypatch.setenv("DISCORD_TOKEN", "test")
 
     log = write_log(tmp_path, LOGGED)
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", str(log), "--data-dir", "custom_state"])
 
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
     assert seen["data_dir"] == "custom_state"
 
 
@@ -605,14 +593,13 @@ def test_topup_fetches_attachments_for_the_new_messages(monkeypatch, tmp_path, s
     monkeypatch.setenv("DISCORD_TOKEN", "test")
 
     log = write_log(tmp_path, LOGGED)
-    monkeypatch.chdir(tmp_path)
     calls = stub_download({newest["attachments"][0]["url"]: make_image_bytes()})
     monkeypatch.setattr(
         "sys.argv",
         ["prog", str(log), "--download-attachments", "--attachment-effort", "0"],
     )
 
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
 
     # Only the new message's attachment was fetched; the 100 already-logged ones were not
     # re-read, so nothing else could have been collected.
@@ -623,10 +610,9 @@ def test_topup_fetches_attachments_for_the_new_messages(monkeypatch, tmp_path, s
 
 def test_topup_without_the_flag_fetches_no_attachments(topup_api, monkeypatch, tmp_path):
     log = write_log(tmp_path, LOGGED)
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", str(log)])
 
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
     assert not (tmp_path / attachments.DEFAULT_ATTACHMENT_DIR).exists()
 
 
@@ -654,11 +640,10 @@ def test_topup_collects_emotes_with_no_flag_at_all(monkeypatch, tmp_path, stub_f
     """
     emote_topup_client(monkeypatch, f"new one <:flushedbread:{EMOTE_ID}>")
     log = write_log(tmp_path, LOGGED)
-    monkeypatch.chdir(tmp_path)
     calls = stub_fetch({f"{emotes.EMOJI_CDN}/{EMOTE_ID}.png": PNG_BYTES})
     monkeypatch.setattr("sys.argv", ["prog", str(log)])
 
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
     assert (tmp_path / emotes.DEFAULT_EMOTE_DIR / f"flushedbread_{EMOTE_ID}.png").exists()
     assert len(calls) == 1
 
@@ -675,13 +660,12 @@ def test_topup_skips_an_emote_it_already_has(monkeypatch, tmp_path, stub_fetch, 
     """
     emote_topup_client(monkeypatch, f"again <:flushedbread:{EMOTE_ID}>")
     log = write_log(tmp_path, LOGGED)
-    monkeypatch.chdir(tmp_path)
     (tmp_path / emotes.DEFAULT_EMOTE_DIR).mkdir()
     (tmp_path / emotes.DEFAULT_EMOTE_DIR / f"itsoldnamewas_{EMOTE_ID}.png").write_bytes(PNG_BYTES)
     calls = stub_fetch({f"{emotes.EMOJI_CDN}/{EMOTE_ID}.png": PNG_BYTES})
     monkeypatch.setattr("sys.argv", ["prog", str(log)])
 
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
     assert calls == [], "an emote already on disk was downloaded again"
     assert any(f"Emotes and stickers: {emotes.STATUS_EXISTS}=1" in line for line in captured_logs)
 
@@ -689,11 +673,10 @@ def test_topup_skips_an_emote_it_already_has(monkeypatch, tmp_path, stub_fetch, 
 def test_topup_opting_out_collects_no_emotes(monkeypatch, tmp_path, stub_fetch):
     emote_topup_client(monkeypatch, f"new one <:flushedbread:{EMOTE_ID}>")
     log = write_log(tmp_path, LOGGED)
-    monkeypatch.chdir(tmp_path)
     calls = stub_fetch({f"{emotes.EMOJI_CDN}/{EMOTE_ID}.png": PNG_BYTES})
     monkeypatch.setattr("sys.argv", ["prog", str(log), "--no-download-emotes"])
 
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
     assert calls == []
     assert not (tmp_path / emotes.DEFAULT_EMOTE_DIR).exists()
 
@@ -701,11 +684,10 @@ def test_topup_opting_out_collects_no_emotes(monkeypatch, tmp_path, stub_fetch):
 def test_a_topup_with_no_emotes_in_it_leaves_no_directories(topup_api, monkeypatch, tmp_path, stub_fetch):
     """What makes the default free: nothing is created until there is something to fetch."""
     log = write_log(tmp_path, LOGGED)
-    monkeypatch.chdir(tmp_path)
     calls = stub_fetch({})
     monkeypatch.setattr("sys.argv", ["prog", str(log)])
 
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
     assert calls == []
     assert not (tmp_path / emotes.DEFAULT_EMOTE_DIR).exists()
     assert not (tmp_path / emotes.DEFAULT_STICKER_DIR).exists()
@@ -714,10 +696,9 @@ def test_a_topup_with_no_emotes_in_it_leaves_no_directories(topup_api, monkeypat
 def test_no_append_writes_only_the_new_messages(topup_api, monkeypatch, tmp_path):
     """--no-append: a snapshot of what is new, with the log left exactly as it was."""
     log = write_log(tmp_path, LOGGED)
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", str(log), "--no-append"])
 
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
 
     produced = [p for p in (tmp_path / retriever.DEFAULT_LOG_DIR).iterdir() if p.name.startswith("discord_topup_")]
     assert len(produced) == 1
@@ -733,10 +714,9 @@ def test_end_to_end_grows_the_original_log_with_no_flag_at_all(topup_api, monkey
     messages into a second file, and the one after that into a third.
     """
     log = write_log(tmp_path, LOGGED)
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", str(log)])
 
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
 
     assert not [p for p in tmp_path.iterdir() if p.name.startswith("discord_topup_")]
     ids = [int(json.loads(line)["id"]) for line in log.read_text().splitlines()]
@@ -746,9 +726,8 @@ def test_end_to_end_grows_the_original_log_with_no_flag_at_all(topup_api, monkey
 def test_appended_log_is_a_valid_input_for_a_further_topup(topup_api, monkeypatch, tmp_path):
     """The output must be re-loadable, or top-ups could not chain."""
     log = write_log(tmp_path, LOGGED)
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", str(log)])
-    run_topup()
+    exit_code(topup.main)
 
     assert logfile.scan_log(log) == (len(LOGGED) + 30, {"100": 1129})
 
@@ -771,10 +750,9 @@ def test_a_second_topup_run_fetches_nothing_at_all(monkeypatch, tmp_path):
 
     install_topup_client(monkeypatch, handler)
     log = write_log(tmp_path, LOGGED)
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", str(log)])
 
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
     first_run_pages = len(fetched)
     assert first_run_pages, "the first run has to have fetched something to be worth re-running"
 
@@ -782,7 +760,7 @@ def test_a_second_topup_run_fetches_nothing_at_all(monkeypatch, tmp_path):
     assert ids_after_first == list(range(1000, 1130))
 
     fetched.clear()
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
 
     assert [int(json.loads(line)["id"]) for line in log.read_text().splitlines()] == ids_after_first
     assert not any("after=1099" in url for url in fetched), "the second run re-read what the first already logged"
@@ -793,10 +771,9 @@ def test_append_repairs_a_log_whose_final_line_has_no_newline(topup_api, monkeyp
     onto it would glue the first new message to it and corrupt both."""
     log = write_log(tmp_path, LOGGED)
     log.write_text(log.read_text().rstrip("\n"))
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", str(log), "--append"])
 
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
 
     ids = [int(json.loads(line)["id"]) for line in log.read_text().splitlines()]
     assert ids == list(range(1000, 1130)), "every line parses; nothing was glued together"
@@ -813,10 +790,9 @@ def write_zstd_log(tmp_path, messages, name="log.jsonl.zst"):
 def test_topup_grows_a_zstd_log_in_place_as_new_frames(topup_api, monkeypatch, tmp_path):
     log = write_zstd_log(tmp_path, LOGGED)
     before = log.read_bytes()
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", str(log)])
 
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
 
     after = log.read_bytes()
     assert after.startswith(before), "appending must add frames, not rewrite the existing ones"
@@ -831,10 +807,9 @@ def test_topup_appends_after_cutting_a_torn_zstd_frame(topup_api, monkeypatch, t
     log = write_zstd_log(tmp_path, LOGGED)
     with log.open("rb+") as fh:
         fh.truncate(log.stat().st_size - 10)
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", str(log)])
 
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
 
     ids = [int(json.loads(line)["id"]) for line in read_log_text(log).splitlines()]
     # Frames hold 40 lines: the torn third frame (1080-1099) is gone, and the top-up
@@ -844,12 +819,11 @@ def test_topup_appends_after_cutting_a_torn_zstd_frame(topup_api, monkeypatch, t
 
 def test_no_append_writes_zstd_unless_told_not_to(topup_api, monkeypatch, tmp_path):
     log = write_log(tmp_path, LOGGED)
-    monkeypatch.chdir(tmp_path)
 
     monkeypatch.setattr("sys.argv", ["prog", str(log), "--no-append"])
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
     monkeypatch.setattr("sys.argv", ["prog", str(log), "--no-append", "--no-zstd"])
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
 
     names = sorted(p.name for p in (tmp_path / retriever.DEFAULT_LOG_DIR).iterdir() if p.name.startswith("discord_topup_"))
     assert [n.rsplit(".", 2)[-2:] for n in names].count(["jsonl", "zst"]) == 1
@@ -868,10 +842,9 @@ def test_nothing_new_leaves_no_file_behind(monkeypatch, tmp_path):
     monkeypatch.setenv("DISCORD_TOKEN", "test")
 
     log = write_log(tmp_path, LOGGED)
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", str(log), "--no-append"])
 
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
     assert not [p for p in tmp_path.iterdir() if p.name.startswith("discord_topup_")]
 
 
@@ -883,10 +856,9 @@ def test_nothing_new_leaves_the_log_byte_for_byte_unchanged(topup_api_nothing_ne
     """
     log = write_log(tmp_path, LOGGED)
     before = log.read_bytes()
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", str(log)])
 
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
     assert log.read_bytes() == before
 
 
@@ -907,10 +879,9 @@ def test_truncated_topup_exits_nonzero(monkeypatch, tmp_path):
     monkeypatch.setenv("DISCORD_TOKEN", "test")
 
     log = write_log(tmp_path, LOGGED)
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", str(log)])
 
-    assert run_topup() == 1, "an incomplete top-up must not exit 0"
+    assert exit_code(topup.main) == 1, "an incomplete top-up must not exit 0"
 
 
 def install_topup_client(monkeypatch, handler):
@@ -936,10 +907,9 @@ def test_new_channels_are_topped_up_by_default(monkeypatch, tmp_path):
 
     install_topup_client(monkeypatch, handler)
     log = write_log(tmp_path, LOGGED)
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", str(log), "--no-append"])
 
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
     produced = [p for p in (tmp_path / retriever.DEFAULT_LOG_DIR).iterdir() if p.name.startswith("discord_topup_")]
     ids = sorted(int(json.loads(line)["id"]) for line in read_log_text(produced[0]).splitlines())
     assert ids == list(range(5000, 5003)), "the new channel's history arrives unprompted"
@@ -958,10 +928,9 @@ def test_new_threads_are_discovered_and_fetched(monkeypatch, tmp_path):
 
     install_topup_client(monkeypatch, handler)
     log = write_log(tmp_path, LOGGED)
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", str(log), "--no-append"])
 
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
     produced = [p for p in (tmp_path / retriever.DEFAULT_LOG_DIR).iterdir() if p.name.startswith("discord_topup_")]
     ids = sorted(int(json.loads(line)["id"]) for line in read_log_text(produced[0]).splitlines())
     assert ids == list(range(7000, 7002))
@@ -993,10 +962,9 @@ def test_topup_excludes_a_channel_already_in_the_log(monkeypatch, tmp_path):
 
     install_topup_client(monkeypatch, handler)
     log = write_log(tmp_path, logged)
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", str(log), "--no-append", "--exclude-channel", "200"])
 
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
     assert _topup_channels_written(tmp_path) == {"100"}, "the excluded channel must not be topped up"
 
 
@@ -1014,10 +982,9 @@ def test_topup_excludes_a_newly_discovered_channel_by_name(monkeypatch, tmp_path
 
     install_topup_client(monkeypatch, handler)
     log = write_log(tmp_path, LOGGED)
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", str(log), "--no-append", "--exclude-name", "mod"])
 
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
     assert _topup_channels_written(tmp_path) == set(), "nothing new should be fetched once the mod channel is excluded"
 
 
@@ -1036,10 +1003,9 @@ def test_topup_excludes_a_thread_under_an_excluded_parent(monkeypatch, tmp_path)
 
     install_topup_client(monkeypatch, handler)
     log = write_log(tmp_path, LOGGED)
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", str(log), "--no-append", "--exclude-name", "mod"])
 
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
     assert "900" not in _topup_channels_written(tmp_path), "a thread under an excluded parent is skipped too"
 
 
@@ -1055,10 +1021,9 @@ def test_failed_discovery_makes_the_topup_exit_nonzero(monkeypatch, tmp_path):
 
     install_topup_client(monkeypatch, handler)
     log = write_log(tmp_path, LOGGED)
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", str(log)])
 
-    assert run_topup() == 1
+    assert exit_code(topup.main) == 1
 
 
 def test_a_second_topup_of_the_same_log_refuses_to_run(topup_api, monkeypatch, tmp_path):
@@ -1066,15 +1031,14 @@ def test_a_second_topup_of_the_same_log_refuses_to_run(topup_api, monkeypatch, t
     new, so every message lands twice and both exit 0."""
     log = write_log(tmp_path, LOGGED)
     before = log.read_bytes()
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", str(log)])
 
     with log.open("rb") as other_run:
         fcntl.flock(other_run, fcntl.LOCK_EX)
-        assert run_topup() == 1
+        assert exit_code(topup.main) == 1
         assert log.read_bytes() == before
 
-    assert run_topup() == 0, "the lock goes with the run that held it"
+    assert exit_code(topup.main) == 0, "the lock goes with the run that held it"
     assert len(read_log_text(log).splitlines()) == len(LOGGED) + 30
 
 
@@ -1107,11 +1071,10 @@ def topup_cut_short(monkeypatch, tmp_path, cut_short):
     monkeypatch.setattr(topup, "topup_channel", fake_topup_channel)
     install_topup_client(monkeypatch, paging_handler(list(LOGGED)))
     log = write_log(tmp_path, LOGGED)
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", str(log), "--download-attachments"])
 
     try:
-        return run_topup()
+        return exit_code(topup.main)
     finally:
         release.set()
 
@@ -1175,10 +1138,9 @@ def test_a_rejected_token_fails_the_run_and_teaches_the_backoff_nothing(monkeypa
     install_topup_client(monkeypatch, lambda request: httpx.Response(401))
     log = write_log(tmp_path, LOGGED)
     before = log.read_bytes()
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", str(log)])
 
-    assert run_topup() == 1
+    assert exit_code(topup.main) == 1
     assert log.read_bytes() == before
     assert not (tmp_path / ".data" / "channel_access.json").exists()
 
@@ -1196,10 +1158,9 @@ def test_a_write_failure_at_close_fails_the_run(topup_api, monkeypatch, tmp_path
 
     monkeypatch.setattr(logfile, "LogWriter", FullDisk)
     log = write_log(tmp_path, LOGGED)
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", str(log)])
 
-    assert run_topup() == 1
+    assert exit_code(topup.main) == 1
     out = capsys.readouterr().out
     assert "NOT written" in out
     assert "Written to" not in out
@@ -1216,11 +1177,10 @@ def test_nothing_more_is_fetched_once_the_writer_has_failed(topup_api, monkeypat
 
     monkeypatch.setattr(topup, "iter_message_pages", counting)
     log = write_log(tmp_path, LOGGED)
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", str(log)])
     retriever.writer_failed.set()
 
-    assert run_topup() == 1
+    assert exit_code(topup.main) == 1
     assert walked == []
 
 
@@ -1244,10 +1204,9 @@ def test_interrupt_during_planning_still_saves_and_summarises(monkeypatch, tmp_p
 
     install_topup_client(monkeypatch, handler)
     log = write_log(tmp_path, LOGGED)
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", str(log)])
 
-    assert run_topup() == 130
+    assert exit_code(topup.main) == 130
 
     state = json.loads((tmp_path / ".data" / "channel_access.json").read_text())
     assert "200" in state["channels"], "the refusal learned during planning is on disk"
@@ -1355,14 +1314,13 @@ def test_hidden_channels_are_not_asked_about_twice(monkeypatch, tmp_path):
 
     install_topup_client(monkeypatch, handler)
     log = write_log(tmp_path, logged)
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", str(log)])
 
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
     first_run = len(asked)
     assert first_run >= len(hidden), "the first run has to find out the hard way"
 
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
     assert len(asked) == first_run, "the second run must not ask about them at all"
 
     # And the reason it did not ask is on disk, not a happy accident.
@@ -1384,14 +1342,13 @@ def test_recheck_all_ignores_the_schedule(monkeypatch, tmp_path):
 
     install_topup_client(monkeypatch, handler)
     log = write_log(tmp_path, LOGGED)
-    monkeypatch.chdir(tmp_path)
 
     monkeypatch.setattr("sys.argv", ["prog", str(log)])
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
     after_first = len(asked)
 
     monkeypatch.setattr("sys.argv", ["prog", str(log), "--recheck-all"])
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
     assert len(asked) > after_first, "--recheck-all must ask regardless of the schedule"
 
 
@@ -1407,16 +1364,15 @@ def test_regaining_access_clears_the_backoff(monkeypatch, tmp_path):
 
     install_topup_client(monkeypatch, handler)
     log = write_log(tmp_path, LOGGED)
-    monkeypatch.chdir(tmp_path)
 
     monkeypatch.setattr("sys.argv", ["prog", str(log)])
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
     assert json.loads((tmp_path / ".data" / "channel_access.json").read_text())["channels"]
 
     # Permissions come back; --recheck-all is how you say so without waiting.
     denied["value"] = False
     monkeypatch.setattr("sys.argv", ["prog", str(log), "--recheck-all"])
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
 
     state = json.loads((tmp_path / ".data" / "channel_access.json").read_text())
     assert state["channels"] == {}, "one good answer wipes the record, not one step of it"
@@ -1440,10 +1396,9 @@ def test_a_rate_limit_never_counts_as_lost_access(monkeypatch, tmp_path):
 
     install_topup_client(monkeypatch, handler)
     log = write_log(tmp_path, LOGGED)
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", str(log)])
 
-    run_topup()
+    exit_code(topup.main)
 
     state_file = tmp_path / ".data" / "channel_access.json"
     if state_file.exists():
@@ -1493,14 +1448,13 @@ def test_a_dormant_thread_costs_no_requests_at_all(monkeypatch, tmp_path):
     handler, asked = thread_guild(logged, [thread_object("900", last_message_id=7000)])
     install_topup_client(monkeypatch, handler)
     log = write_log(tmp_path, logged)
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", str(log)])
 
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
     assert touching(asked, "900"), "the first run has to look at it to learn anything"
 
     asked.clear()
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
     assert touching(asked, "900") == [], "a deferred thread must cost nothing whatsoever"
 
 
@@ -1509,12 +1463,11 @@ def test_an_ordinary_channel_is_never_deferred_by_dormancy(monkeypatch, tmp_path
     handler, asked = thread_guild(list(LOGGED), [])
     install_topup_client(monkeypatch, handler)
     log = write_log(tmp_path, LOGGED)
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", str(log)])
 
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
     asked.clear()
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
 
     assert touching(asked, "100"), "channel 100 is ancient but must still be checked"
 
@@ -1526,12 +1479,11 @@ def test_an_active_thread_is_checked_on_every_run(monkeypatch, tmp_path):
     handler, asked = thread_guild(logged, [thread_object("900", last_message_id=recent)])
     install_topup_client(monkeypatch, handler)
     log = write_log(tmp_path, logged)
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", str(log)])
 
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
     asked.clear()
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
 
     assert touching(asked, "900"), "two days quiet is not dormant"
 
@@ -1543,12 +1495,11 @@ def test_a_revived_thread_is_checked_despite_its_tier(monkeypatch, tmp_path):
     handler, asked = thread_guild(logged, [thread_object("900", last_message_id=9999)])
     install_topup_client(monkeypatch, handler)
     log = write_log(tmp_path, logged)
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", str(log)])
 
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
     asked.clear()
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
 
     assert touching(asked, "900"), "revival outranks the schedule"
 
@@ -1559,12 +1510,11 @@ def test_an_unknown_last_message_id_leaves_the_tier_in_charge(monkeypatch, tmp_p
     handler, asked = thread_guild(logged, [thread_object("900")])  # no last_message_id
     install_topup_client(monkeypatch, handler)
     log = write_log(tmp_path, logged)
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", str(log)])
 
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
     asked.clear()
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
 
     assert touching(asked, "900") == []
 
@@ -1590,20 +1540,19 @@ def test_a_deferred_thread_never_loses_a_message(monkeypatch, tmp_path):
 
     install_topup_client(monkeypatch, handler)
     log = write_log(tmp_path, logged, name="log.jsonl")
-    monkeypatch.chdir(tmp_path)
 
     monkeypatch.setattr("sys.argv", ["prog", str(log), "--append"])
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
 
     # It goes quiet, gets deferred, and only then does someone post in it.
     asked.clear()
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
     assert touching(asked, "900") == [], "deferred, as expected"
 
     live.append(message(7001, channel_id="900"))
     state["pager"] = paging_handler(live)
     monkeypatch.setattr("sys.argv", ["prog", str(log), "--append", "--recheck-threads"])
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
 
     ids = [int(json.loads(line)["id"]) for line in log.read_text().splitlines()]
     assert 7001 in ids, "the message waited, it was never lost"
@@ -1615,14 +1564,13 @@ def test_a_deferred_thread_does_not_reset_its_own_timer(monkeypatch, tmp_path):
     handler, _ = thread_guild(logged, [thread_object("900", last_message_id=7000)])
     install_topup_client(monkeypatch, handler)
     log = write_log(tmp_path, logged)
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", str(log)])
 
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
     state_file = tmp_path / ".data" / "thread_dormancy.json"
     after_first = state_file.read_text()
 
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
 
     assert state_file.read_text() == after_first, "a skip must not count as a check"
 
@@ -1641,10 +1589,9 @@ def test_a_truncated_thread_is_not_recorded_as_checked(monkeypatch, tmp_path):
 
     install_topup_client(monkeypatch, handler)
     log = write_log(tmp_path, logged)
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", str(log)])
 
-    assert run_topup() == 1, "a truncated run still exits non-zero"
+    assert exit_code(topup.main) == 1, "a truncated run still exits non-zero"
 
     state_file = tmp_path / ".data" / "thread_dormancy.json"
     recorded = json.loads(state_file.read_text())["threads"] if state_file.exists() else {}
@@ -1657,10 +1604,9 @@ def test_a_thread_that_refused_access_is_not_recorded_as_checked(monkeypatch, tm
     handler, _ = thread_guild(logged, [thread_object("900")], denied={"900"})
     install_topup_client(monkeypatch, handler)
     log = write_log(tmp_path, logged)
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", str(log)])
 
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
 
     state_file = tmp_path / ".data" / "thread_dormancy.json"
     recorded = json.loads(state_file.read_text())["threads"] if state_file.exists() else {}
@@ -1690,12 +1636,11 @@ def test_a_thread_that_cannot_be_classified_is_checked(monkeypatch, tmp_path):
 
     install_topup_client(monkeypatch, logging_handler)
     log = write_log(tmp_path, logged)
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", str(log)])
 
-    run_topup()
+    exit_code(topup.main)
     asked.clear()
-    run_topup()
+    exit_code(topup.main)
 
     assert touching(asked, "900"), "unclassifiable means check it, never skip it"
 
@@ -1706,14 +1651,13 @@ def test_the_recheck_flags_ignore_the_dormancy_schedule(monkeypatch, tmp_path, f
     handler, asked = thread_guild(logged, [thread_object("900", last_message_id=7000)])
     install_topup_client(monkeypatch, handler)
     log = write_log(tmp_path, logged)
-    monkeypatch.chdir(tmp_path)
 
     monkeypatch.setattr("sys.argv", ["prog", str(log)])
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
 
     asked.clear()
     monkeypatch.setattr("sys.argv", ["prog", str(log), flag])
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
 
     assert touching(asked, "900"), f"{flag} must ask regardless of the schedule"
 
@@ -1724,14 +1668,13 @@ def test_deleting_the_schedule_costs_one_slow_run_not_a_failed_one(monkeypatch, 
     handler, asked = thread_guild(logged, [thread_object("900", last_message_id=7000)])
     install_topup_client(monkeypatch, handler)
     log = write_log(tmp_path, logged)
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", str(log)])
 
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
     (tmp_path / ".data" / "thread_dormancy.json").unlink()
 
     asked.clear()
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
     assert touching(asked, "900"), "forgetting means re-checking, not failing"
 
 
@@ -1811,7 +1754,6 @@ def _topup_with_one_new_image(monkeypatch, tmp_path, extra_args):
     monkeypatch.setattr(topup, "build_client", lambda token, data_dir=None: httpx.Client(transport=httpx.MockTransport(handler), timeout=5))
     monkeypatch.setenv("DISCORD_TOKEN", "test")
     log = write_log(tmp_path, LOGGED)
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", str(log), "--download-attachments", "--attachment-effort", "0", *extra_args])
     return log, newest["attachments"][0]["url"]
 
@@ -1830,7 +1772,7 @@ def test_spot_runs_on_the_grown_log_before_the_local_sweep(monkeypatch, tmp_path
     log, url = _topup_with_one_new_image(monkeypatch, tmp_path, ["--spot", "c8a.large"])
     stub_download({url: make_image_bytes()})
 
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
     # Appending, so the log being grown is the only place the new URLs can be.
     assert seen["logs"] == [str(log)]
     assert seen["type"] == "c8a.large"
@@ -1852,7 +1794,7 @@ def test_a_failed_spot_run_falls_back_to_compressing_locally(monkeypatch, tmp_pa
     _, url = _topup_with_one_new_image(monkeypatch, tmp_path, ["--spot"])
     stub_download({url: make_image_bytes()})
 
-    assert run_topup() == 0
+    assert exit_code(topup.main) == 0
     assert blob_for(make_image_bytes(), tmp_path / attachments.DEFAULT_ATTACHMENT_DIR).exists()
 
 
@@ -1860,4 +1802,4 @@ def test_a_failed_spot_run_falls_back_to_compressing_locally(monkeypatch, tmp_pa
 def test_spot_refuses_flag_combinations_where_it_could_never_run(monkeypatch, tmp_path, args):
     log = write_log(tmp_path, LOGGED)
     monkeypatch.setattr("sys.argv", ["prog", str(log), *args])
-    assert run_topup() == 1
+    assert exit_code(topup.main) == 1

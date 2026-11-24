@@ -10,7 +10,7 @@ import pytest
 
 from discord_message_retriever import deleter, throttle
 
-from .conftest import message
+from .conftest import exit_code, message
 from .test_throttle import FakeTime
 
 
@@ -43,11 +43,7 @@ def delete_one():
 
 def run_main(monkeypatch, argv):
     monkeypatch.setattr(sys, "argv", argv)
-    try:
-        deleter.main()
-    except SystemExit as exc:
-        return exc.code or 0
-    return 0
+    return exit_code(deleter.main)
 
 
 # --- choosing what to delete ----------------------------------------------------------
@@ -88,7 +84,6 @@ def test_author_ids_match_as_strings_or_ints():
 def test_without_confirm_nothing_is_deleted(tmp_path, monkeypatch, capsys):
     """The default must be a preview. A destructive default would be indefensible."""
     log = write_log(tmp_path, MIXED)
-    monkeypatch.chdir(tmp_path)
 
     called = []
 
@@ -161,7 +156,6 @@ def test_a_dead_token_aborts_instead_of_grinding(tmp_path, mock_api):
 
 def test_an_aborted_run_exits_nonzero(tmp_path, mock_api, monkeypatch):
     log = write_log(tmp_path, MIXED)
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("DISCORD_TOKEN", "x")
     client = mock_api(lambda request: httpx.Response(401))
     monkeypatch.setattr(deleter, "build_client", lambda token: client)
@@ -172,7 +166,6 @@ def test_an_aborted_run_exits_nonzero(tmp_path, mock_api, monkeypatch):
 def test_undeletable_messages_make_the_run_exit_nonzero(tmp_path, mock_api, monkeypatch):
     """An erasure tool must not report success while the messages still exist."""
     log = write_log(tmp_path, MIXED)
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("DISCORD_TOKEN", "x")
     client = mock_api(lambda request: httpx.Response(403))
     monkeypatch.setattr(deleter, "build_client", lambda token: client)
@@ -238,7 +231,6 @@ def test_delete_uses_the_delete_verb_on_the_right_url(mock_api):
 
 def test_run_records_every_outcome_in_a_manifest(tmp_path, mock_api, monkeypatch):
     """What was destroyed has to be recoverable as a record, even though the content is not."""
-    monkeypatch.chdir(tmp_path)
     seen = []
 
     def handler(request):
@@ -265,7 +257,6 @@ def test_run_records_every_outcome_in_a_manifest(tmp_path, mock_api, monkeypatch
 
 def test_confirmed_run_deletes_and_exits_zero(tmp_path, mock_api, monkeypatch, capsys):
     log = write_log(tmp_path, MIXED)
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("DISCORD_TOKEN", "x")
     client = mock_api(lambda request: httpx.Response(204))
     monkeypatch.setattr(deleter, "build_client", lambda token: client)
@@ -281,7 +272,6 @@ def test_confirmed_run_deletes_and_exits_zero(tmp_path, mock_api, monkeypatch, c
 
 def test_a_failed_deletion_makes_the_run_exit_nonzero(tmp_path, mock_api, monkeypatch):
     log = write_log(tmp_path, MIXED)
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("DISCORD_TOKEN", "x")
     client = mock_api(lambda request: httpx.Response(500))
     monkeypatch.setattr(deleter, "build_client", lambda token: client)
@@ -291,7 +281,6 @@ def test_a_failed_deletion_makes_the_run_exit_nonzero(tmp_path, mock_api, monkey
 
 def test_negative_delay_is_rejected(tmp_path, monkeypatch):
     log = write_log(tmp_path, MIXED)
-    monkeypatch.chdir(tmp_path)
     assert run_main(monkeypatch, ["prog", str(log), "111", "--delay", "-1"]) == 1
 
 
@@ -299,13 +288,11 @@ def test_an_unusable_log_exits_with_an_error(tmp_path, monkeypatch):
     """The log is now streamed, but an empty one must still refuse to run."""
     log = tmp_path / "log.jsonl"
     log.write_text("junk\n")
-    monkeypatch.chdir(tmp_path)
     assert run_main(monkeypatch, ["prog", str(log), "111"]) == 1
 
 
 def test_rerunning_after_a_completed_wipe_is_a_no_op(tmp_path, mock_api, monkeypatch):
     """Everything 404s the second time, so a repeat run is safe rather than destructive."""
-    monkeypatch.chdir(tmp_path)
     mock_api(lambda request: httpx.Response(404))
     targets = deleter.targets_from_log(MIXED, ["111"])
     counts, _ = deleter.run_deletion(targets, delay=0, manifest_path=str(tmp_path / "m.jsonl"))
@@ -340,7 +327,6 @@ def test_a_resumed_run_does_not_re_contact_discord(tmp_path, mock_api, monkeypat
     280 messages in meant 280 pointless requests against the rate limit that stopped it.
     """
     log = write_log(tmp_path, MIXED)
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("DISCORD_TOKEN", "x")
 
     requested = []
@@ -363,7 +349,6 @@ def test_a_resumed_run_does_not_re_contact_discord(tmp_path, mock_api, monkeypat
 
 def test_resume_skips_only_the_settled_messages(tmp_path, mock_api, monkeypatch):
     log = write_log(tmp_path, MIXED)
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("DISCORD_TOKEN", "x")
 
     # A prior run finished 1000 and failed 1002.
@@ -391,7 +376,6 @@ def test_resume_skips_only_the_settled_messages(tmp_path, mock_api, monkeypatch)
 
 def test_restart_ignores_the_manifest(tmp_path, mock_api, monkeypatch):
     log = write_log(tmp_path, MIXED)
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("DISCORD_TOKEN", "x")
     (tmp_path / "deleted_111.jsonl").write_text(json.dumps({"id": "1000", "status": deleter.STATUS_DELETED}) + "\n")
 

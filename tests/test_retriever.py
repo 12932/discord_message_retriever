@@ -8,7 +8,7 @@ import pytest
 
 from discord_message_retriever import logfile, retriever, throttle
 
-from .conftest import message, paging_handler, read_log_text
+from .conftest import exit_code, message, paging_handler, read_log_text
 
 # --- request layer: a failure must never look like an empty result -------------------
 
@@ -862,21 +862,11 @@ def guild_api(monkeypatch):
     return live
 
 
-def run_main():
-    """Call main() and return its exit code; it returns normally on success."""
-    try:
-        retriever.main()
-    except SystemExit as exc:
-        return exc.code or 0
-    return 0
-
-
 @pytest.mark.parametrize("fmt", ["json", "txt"])
 def test_guild_run_writes_exactly_one_non_empty_file(guild_api, monkeypatch, tmp_path, fmt):
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", "600000000000000005", fmt, "guild"])
 
-    assert run_main() == 0, "a clean run must exit 0"
+    assert exit_code(retriever.main) == 0, "a clean run must exit 0"
 
     # Logs land in the log directory, not scattered across the working directory.
     assert list(tmp_path.iterdir()) == [tmp_path / retriever.DEFAULT_LOG_DIR]
@@ -888,9 +878,8 @@ def test_guild_run_writes_exactly_one_non_empty_file(guild_api, monkeypatch, tmp
 
 @pytest.mark.parametrize(("flags", "suffix", "compressed"), [([], ".jsonl.zst", True), (["--no-zstd"], ".jsonl", False)])
 def test_json_logs_are_zstd_unless_told_not_to(guild_api, monkeypatch, tmp_path, flags, suffix, compressed):
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", "600000000000000005", "json", "guild", *flags])
-    assert run_main() == 0
+    assert exit_code(retriever.main) == 0
 
     (produced,) = (tmp_path / retriever.DEFAULT_LOG_DIR).iterdir()
     assert produced.name.endswith(suffix)
@@ -899,9 +888,8 @@ def test_json_logs_are_zstd_unless_told_not_to(guild_api, monkeypatch, tmp_path,
 
 
 def test_output_dir_can_be_overridden(guild_api, monkeypatch, tmp_path):
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", "600000000000000005", "json", "guild", "--output-dir", "elsewhere"])
-    assert run_main() == 0
+    assert exit_code(retriever.main) == 0
 
     assert list(tmp_path.iterdir()) == [tmp_path / "elsewhere"]
     assert len(list((tmp_path / "elsewhere").iterdir())) == 1
@@ -910,17 +898,15 @@ def test_output_dir_can_be_overridden(guild_api, monkeypatch, tmp_path):
 def test_a_run_that_writes_nothing_leaves_no_directory(monkeypatch, tmp_path, mock_api):
     """The lazy-open rule extends to the directory: no output, no artefacts at all."""
     mock_api(paging_handler([]))
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", "100", "json", "channel"])
 
-    run_main()
+    exit_code(retriever.main)
     assert list(tmp_path.iterdir()) == []
 
 
 def test_txt_guild_output_is_chronologically_sorted(guild_api, monkeypatch, tmp_path):
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", "600000000000000005", "txt", "guild"])
-    assert run_main() == 0
+    assert exit_code(retriever.main) == 0
 
     lines = read_log_text(next((tmp_path / retriever.DEFAULT_LOG_DIR).iterdir())).splitlines()
     stamps = [line.split("]")[0] for line in lines]
@@ -928,9 +914,8 @@ def test_txt_guild_output_is_chronologically_sorted(guild_api, monkeypatch, tmp_
 
 
 def test_json_guild_output_is_valid_jsonl(guild_api, monkeypatch, tmp_path):
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", "600000000000000005", "json", "guild"])
-    assert run_main() == 0
+    assert exit_code(retriever.main) == 0
 
     for line in read_log_text(next((tmp_path / retriever.DEFAULT_LOG_DIR).iterdir())).splitlines():
         assert "id" in json.loads(line)
@@ -944,10 +929,9 @@ def test_failed_channel_listing_makes_the_guild_run_exit_nonzero(monkeypatch, tm
         lambda token: httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(500)), timeout=5),
     )
     monkeypatch.setenv("DISCORD_TOKEN", "test")
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", "600000000000000005", "json", "guild"])
 
-    assert run_main() == 1
+    assert exit_code(retriever.main) == 1
     assert list(tmp_path.iterdir()) == [], "no output file should pretend to be the guild"
 
 
@@ -958,15 +942,14 @@ def test_a_non_numeric_id_is_rejected_before_any_request(monkeypatch, captured_l
     monkeypatch.setattr(retriever, "build_client", lambda *a, **k: pytest.fail("the guard must fire before build_client"))
     monkeypatch.setattr("sys.argv", ["prog", bad_id, "json", "channel"])
 
-    assert run_main() == 1
+    assert exit_code(retriever.main) == 1
     assert any("not a valid Discord id" in line for line in captured_logs)
 
 
 def test_an_id_with_surrounding_whitespace_is_accepted(guild_api, monkeypatch, tmp_path):
     """Copy-paste picks up stray spaces; stripping them beats rejecting a real id."""
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", "  600000000000000005 ", "json", "guild"])
-    assert run_main() == 0
+    assert exit_code(retriever.main) == 0
 
 
 def install_client(monkeypatch, handler):
@@ -1009,10 +992,9 @@ def test_guild_run_includes_thread_messages(monkeypatch, tmp_path):
         return pager(request)
 
     install_client(monkeypatch, handler)
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", "1", "json", "guild"])
 
-    assert run_main() == 0
+    assert exit_code(retriever.main) == 0
     produced = next((tmp_path / retriever.DEFAULT_LOG_DIR).iterdir())
     ids = {json.loads(line)["id"] for line in read_log_text(produced).splitlines()}
     assert ids == {str(i) for i in [*range(1000, 1005), *range(2000, 2003), *range(3000, 3002)]}
@@ -1050,13 +1032,12 @@ def test_guild_run_excludes_channels_by_id_and_name_with_their_threads(monkeypat
         return pager(request)
 
     install_client(monkeypatch, handler)
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(
         "sys.argv",
         ["prog", "1", "json", "guild", "--exclude-name", "mod", "--exclude-channel", "30"],
     )
 
-    assert run_main() == 0
+    assert exit_code(retriever.main) == 0
     produced = next((tmp_path / retriever.DEFAULT_LOG_DIR).iterdir())
     channels = {json.loads(line)["channel_id"] for line in read_log_text(produced).splitlines()}
     assert channels == {"10", "901"}, "excluded channels and the thread under one of them are all skipped"
@@ -1089,10 +1070,9 @@ def test_forum_content_is_reached_through_its_threads(monkeypatch, tmp_path):
         return pager(request)
 
     install_client(monkeypatch, handler)
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", "1", "json", "guild"])
 
-    assert run_main() == 0
+    assert exit_code(retriever.main) == 0
     produced = next((tmp_path / retriever.DEFAULT_LOG_DIR).iterdir())
     ids = {json.loads(line)["id"] for line in read_log_text(produced).splitlines()}
     assert ids == {str(i) for i in range(3000, 3003)}
@@ -1123,10 +1103,9 @@ def test_channel_run_includes_its_own_threads_only(monkeypatch, tmp_path):
         return pager(request)
 
     install_client(monkeypatch, handler)
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", "10", "json", "channel"])
 
-    assert run_main() == 0
+    assert exit_code(retriever.main) == 0
     produced = next((tmp_path / retriever.DEFAULT_LOG_DIR).iterdir())
     ids = {json.loads(line)["id"] for line in read_log_text(produced).splitlines()}
     assert ids == {str(i) for i in [*range(1000, 1003), *range(2000, 2002)]}
@@ -1148,10 +1127,9 @@ def test_failed_thread_listing_marks_the_run_incomplete(monkeypatch, tmp_path):
         return pager(request)
 
     install_client(monkeypatch, handler)
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", "1", "json", "guild"])
 
-    assert run_main() == 1
+    assert exit_code(retriever.main) == 1
     produced = next((tmp_path / retriever.DEFAULT_LOG_DIR).iterdir())
     assert len(read_log_text(produced).splitlines()) == 3, "channel messages are still kept"
 
@@ -1175,10 +1153,9 @@ def test_unnamed_group_dm_run_writes_a_log(monkeypatch, tmp_path):
         return pager(request)
 
     install_client(monkeypatch, handler)
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", "300", "json", "dm"])
 
-    assert run_main() == 0
+    assert exit_code(retriever.main) == 0
     produced = next((tmp_path / retriever.DEFAULT_LOG_DIR).iterdir())
     assert len(read_log_text(produced).splitlines()) == 3
     assert "alice" in produced.name

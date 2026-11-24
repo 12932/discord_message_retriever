@@ -45,6 +45,25 @@ def no_ambient_discord_token(monkeypatch, tmp_path_factory):
 
 
 @pytest.fixture(autouse=True)
+def own_working_directory(monkeypatch, tmp_path):
+    """Every test runs in its own empty directory.
+
+    The tools write relative paths by default - logs/, .data/, attachments/ - so this is
+    what keeps a test from leaving any of them in the checkout.
+    """
+    monkeypatch.chdir(tmp_path)
+
+
+def exit_code(main):
+    """Call an entry point and return its exit code; it returns normally on success."""
+    try:
+        main()
+    except SystemExit as exc:
+        return exc.code or 0
+    return 0
+
+
+@pytest.fixture(autouse=True)
 def fresh_module_state(monkeypatch):
     """Reset the module-level globals so tests cannot leak into one another."""
     monkeypatch.setattr(retriever, "write_queue", queue.Queue())
