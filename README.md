@@ -459,8 +459,7 @@ throwing away the whole log.
 
 Many small top-ups leave many small frames, each compressed on its own. The cost is
 slight, but `zstd -d log.jsonl.zst -c | zstd -3 -o compact.jsonl.zst` merges them back
-into one tight stream whenever you like. The design notes are in
-[ZSTD_FEASIBILITY_INVESTIGATION.md](ZSTD_FEASIBILITY_INVESTIGATION.md).
+into one tight stream whenever you like.
 
 # Emotes and stickers
 
