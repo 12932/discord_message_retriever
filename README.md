@@ -23,11 +23,19 @@ attachments. Everything else works without it.
 brew install ffmpeg
 ```
 
-The Discord token is read from the `DISCORD_TOKEN` environment variable — it is not
-stored in the source.
+The Discord token lives in a `.env` file in the project root, beside `pyproject.toml`:
 
 ```sh
-export DISCORD_TOKEN='your-token-here'
+DISCORD_TOKEN=your-token-here
+```
+
+That file is gitignored, so the token is never committed, and every tool reads it - the
+retriever, top-ups, rescues and the deleter - so no command needs a prefix. It also holds
+the AWS key for [`--spot`](#encoding-on-an-ec2-spot-instance). A `DISCORD_TOKEN` set in
+the environment still takes precedence, for a one-off run with a different account:
+
+```sh
+export DISCORD_TOKEN='another-token'   # overrides .env for this shell only
 ```
 
 # Usage
@@ -215,8 +223,9 @@ The index is the only sidecar in the project that is a source of truth rather th
 optimisation, and it is handled accordingly. Entries are appended **after** the bytes are
 committed, never before: a crash in between therefore leaves a blob nobody claims — bytes
 intact, attribution lost — rather than a record claiming success for a blob that is not
-there, which resume would trust forever. The exposure is bounded by the in-flight download
-limit rather than by the length of the run.
+there, which resume would trust forever. The exposure is whatever finished downloading
+since the last page of messages, because results are recorded once per page - not the
+length of the run.
 
 It is authoritative for attribution but only *advisory* for resume, so a lost line costs a
 re-download and a re-hash rather than an attachment. That is what makes it safe to delete.
@@ -267,11 +276,25 @@ deferral deliberate: archive server after server back to back, spending every li
 it is fresh, then run one big encode overnight. The trade is disk: spooled originals run
 several times larger than their eventual AVIFs, so do not defer indefinitely.
 
+The progress bar counts each file the moment its worker finishes it, so one slow encode — a
+very large image takes many times longer than a typical photo — holds up only its own
+tick, not the ones behind it.
+
 A run cut short is resumed by simply running it again: anything already fetched —
 finished, kept-as-original, or still spooled — is left alone, so only what is missing
 gets pulled. Writes are atomic — staged as `.part` and renamed only when complete — so
 even a hard kill or power cut cannot leave a half-written file that a resume would
-mistake for a finished one. Download failures are recorded in `attachments.failed.jsonl`
+mistake for a finished one.
+
+Those staging files are cleaned up too. Writes into the store stage in one flat
+`attachments/.staging/` directory rather than beside the blob each will become, so finding
+every one left behind is a single small listing rather than a walk of the whole store.
+A Ctrl-C removes what its own killed workers were writing before it exits. A hard kill,
+power cut or closed terminal cannot, so every run starts by sweeping `.staging/` and the
+spool of any `.part` over an hour old — far past any live writer, so a concurrent run's
+work in progress is never touched. The emote and sticker directories get the same sweep.
+
+Download failures are recorded in `attachments.failed.jsonl`
 beside the directory as they happen and make the run exit 1 — but retry soon, before the
 links expire.
 
@@ -315,6 +338,66 @@ designed to avoid. Those are reported as `failed`.
 ffmpeg is optional and only needed for video thumbnails; without it on `PATH` videos are
 skipped with a warning rather than failing the run. EXIF is not carried into the output,
 so GPS coordinates on phone uploads are dropped.
+
+## Encoding on an EC2 Spot instance
+
+Effort-8 AVIF costs about nine core-seconds an image, so a big spool takes a while even on a
+fast desktop. `--spot` rents one many-core Spot machine for a few minutes instead:
+
+```sh
+# Straight from a top-up - it already knows its own log:
+uv run --extra spot discord-log-topup "logs/discord_log_....jsonl" --download-attachments --spot
+
+# Or later, for whatever is still spooled:
+uv run --extra spot discord-attachment-compress --spot --spot-log "logs/discord_log_....jsonl"
+```
+
+Measured on 757 images (591 MB): a c8a.16xlarge had them all back in **2 min 56 s for about
+4.5¢**, against about 14 minutes on a Ryzen 7 9800X3D. Per core the two are equal; the
+instance just has 64 of them. `--spot c8a.large` and friends pick another size.
+
+Nothing is uploaded from the spool. Every spooled image came from a signed CDN URL that
+stays valid for about a day, so the instance is given those URLs - found in the log you
+pass with `--spot-log`, matched to spool digests through the index - together with the
+SHA256 each must hash to. It runs this project's own `run_compress_phase` from the same
+`uv.lock`, so its output is **byte-identical** to a local encode, and streams each finished
+blob back into `attachments/blobs/` as it lands. The ordinary local sweep then runs as it
+always does: blobs that arrived just clear their spool entry, and everything else is
+encoded locally. That "everything else" is deliberate:
+
+- **videos** - their spool entry is a frame from *your* ffmpeg, which another build could
+  hash differently, so they never leave;
+- **expired URLs**, or any whose bytes no longer match - always safe to leave, because the
+  bytes are already in the spool;
+- **anything the run did not finish** - a failed launch, a lost Spot instance, Ctrl-C. The
+  spot phase is best effort; the local sweep is the guarantee.
+
+On a many-core machine the slowest encodes set the wall time, so the instance encodes in
+largest-first order (by pixel count, from image headers).
+
+**Trust is per run.** The client generates a throwaway TLS key and certificate and a random
+secret and hands them to the instance in its user data. It then trusts that certificate and
+nothing else, so it can only be talking to the machine it launched, and the instance answers
+nothing that lacks the secret. The instance has no IAM role and never sees your Discord
+token; signed URLs need neither. It powers itself off (which terminates it) after an hour
+whatever happens to the client.
+
+**AWS access** comes from a key that can do nothing except assume a role. That role can only
+launch instances tagged `purpose=spot-compress`, of a few types (`c8a`, `c9g`, `c8g`, `t9g`),
+from Debian's official images, into one security group, and terminate only instances with
+that tag. It has no `PassRole`, no IAM, and no S3. One-time setup, with admin credentials:
+
+```sh
+uv run --extra spot python scripts/spot_setup.py          # writes .env in the project root
+```
+
+The key is written to the project's own `.env` (`--spot-env` points elsewhere), next to
+`pyproject.toml`. It is gitignored, and it is never part of what is shipped to the instance:
+that payload is `pyproject.toml`, `uv.lock`, `README.md` and `src/`, with any `.env` filtered
+out even if one strays into `src/`. Mind that a project inside a synced folder (Dropbox and
+the like) syncs the key with it. A leaked key is contained but not harmless: it can still
+launch allowed Spot instances up to your account's Spot vCPU quota, so an AWS Budgets alert
+is the right backstop.
 
 ## TODO: what to do with oddball attachments
 

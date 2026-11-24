@@ -163,11 +163,14 @@ class DiscordAccessError(DiscordApiError):
 
 
 def get_auth_token():
-    token = os.environ.get("DISCORD_TOKEN")
+    """DISCORD_TOKEN from the environment, or else from the project's .env (see envfile)."""
+    from discord_message_retriever import envfile
+
+    token = envfile.get("DISCORD_TOKEN")
     if not token:
         logger.error(
-            "No Discord token found. Set the DISCORD_TOKEN environment variable, e.g. "
-            "DISCORD_TOKEN=... discord-message-retriever <id> txt channel"
+            f"No Discord token found. Put DISCORD_TOKEN=... in {envfile.ENV_FILE}, or set the "
+            "DISCORD_TOKEN environment variable for a one-off run"
         )
         sys.exit(1)
     return token

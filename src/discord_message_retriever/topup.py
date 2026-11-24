@@ -28,6 +28,7 @@ from discord_message_retriever import attachments as attachments_module
 from discord_message_retriever import emotes as emotes_module
 from discord_message_retriever import exclude as exclude_module
 from discord_message_retriever import retriever
+from discord_message_retriever import spot as spot_module
 from discord_message_retriever.backoff import DEFAULT_DATA_DIR, AccessBackoff, format_delay
 from discord_message_retriever.dormancy import ThreadSchedule
 from discord_message_retriever.logfile import ensure_trailing_newline, scan_log
@@ -567,11 +568,18 @@ def main():
         ),
     )
     attachments_module.add_arguments(parser)
+    spot_module.add_spot_arguments(parser, with_log=False)
     emotes_module.add_arguments(parser)
     exclude_module.add_arguments(parser)
     args = parser.parse_args()
     attachments_module.validate_arguments(args)
     emotes_module.validate_arguments(args)
+    if args.spot and not args.download_attachments:
+        logger.error("--spot encodes downloaded attachments, so it needs --download-attachments")
+        sys.exit(1)
+    if args.spot and args.defer_compression:
+        logger.error("--spot and --defer-compression contradict each other: one encodes now, the other later")
+        sys.exit(1)
 
     channel_filter = exclude_module.from_args(args)
 
@@ -745,7 +753,15 @@ def main():
 
         if not interrupted and not args.defer_compression:
             try:
-                compress_counts = attachments_module.run_compress_phase(args.attachment_dir, attachments_module.settings_from_args(args))
+                settings = attachments_module.settings_from_args(args)
+                # The spool can hold leftovers from earlier runs as well as this one's, so
+                # the spot phase looks for URLs in the log being topped up and, with
+                # --no-append, in the snapshot just written. The writer has stopped by now,
+                # so both are complete on disk.
+                spot_logs = list(dict.fromkeys([str(args.logfile), str(output_path)]))
+                # The top-up's own Discord session is live, so expired URLs can be re-signed.
+                spot_module.run_best_effort(args.attachment_dir, settings, args, spot_logs, fetch_message=retriever.get_message)
+                compress_counts = attachments_module.run_compress_phase(args.attachment_dir, settings)
             except KeyboardInterrupt:
                 interrupted = True
                 logger.warning("Compression interrupted - nothing is lost; resume any time with `discord-attachment-compress`")

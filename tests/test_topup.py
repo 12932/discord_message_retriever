@@ -1610,3 +1610,79 @@ def test_deferred_channels_are_reported_not_hidden():
     assert "1 channel(s) not asked about" in text
     assert "next check in 2h" in text
     assert "--recheck-all" in text
+
+
+# --- --spot --------------------------------------------------------------------------
+
+
+def _topup_with_one_new_image(monkeypatch, tmp_path, extra_args):
+    newest = message(1100)
+    newest["attachments"] = [
+        {
+            "id": "77",
+            "url": "https://cdn.discordapp.com/attachments/100/77/pic.png",
+            "filename": "pic.png",
+            "content_type": "image/png",
+            "size": 100,
+        }
+    ]
+    live = LOGGED + [newest]
+
+    def handler(request):
+        if "/guilds/" in str(request.url) and "/channels" not in str(request.url):
+            return httpx.Response(200, json={"name": "TestGuild"})
+        return paging_handler(live)(request)
+
+    monkeypatch.setattr(topup, "build_client", lambda token, data_dir=None: httpx.Client(transport=httpx.MockTransport(handler), timeout=5))
+    monkeypatch.setenv("DISCORD_TOKEN", "test")
+    log = write_log(tmp_path, LOGGED)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["prog", str(log), "--download-attachments", "--attachment-effort", "0", *extra_args])
+    return log, newest["attachments"][0]["url"]
+
+
+def test_spot_runs_on_the_grown_log_before_the_local_sweep(monkeypatch, tmp_path, stub_download, threaded_pool):
+    from discord_message_retriever import spot
+
+    seen = {}
+
+    def fake_run_spot(outdir, settings, log_paths, instance_type, max_price, env_file, fetch_message):
+        seen.update(logs=log_paths, type=instance_type, spooled=len(attachments.spooled_files(outdir)), quality=settings.quality)
+        seen["refresher"] = fetch_message
+        return {}
+
+    monkeypatch.setattr(spot, "run_spot", fake_run_spot)
+    log, url = _topup_with_one_new_image(monkeypatch, tmp_path, ["--spot", "c8a.large"])
+    stub_download({url: make_image_bytes()})
+
+    assert run_topup() == 0
+    # Appending, so the log being grown is the only place the new URLs can be.
+    assert seen["logs"] == [str(log)]
+    assert seen["type"] == "c8a.large"
+    # The top-up's live Discord session is handed over, so expired URLs can be re-signed.
+    assert seen["refresher"] is retriever.get_message
+    # It ran while the image was still spooled - before the local sweep, not after it.
+    assert seen["spooled"] == 1
+    # And the local sweep still ran: the stub delivered nothing, so it encoded the image itself.
+    assert blob_for(make_image_bytes(), tmp_path / attachments.DEFAULT_ATTACHMENT_DIR).exists()
+
+
+def test_a_failed_spot_run_falls_back_to_compressing_locally(monkeypatch, tmp_path, stub_download, threaded_pool):
+    from discord_message_retriever import spot
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("no capacity anywhere")
+
+    monkeypatch.setattr(spot, "run_spot", broken)
+    _, url = _topup_with_one_new_image(monkeypatch, tmp_path, ["--spot"])
+    stub_download({url: make_image_bytes()})
+
+    assert run_topup() == 0
+    assert blob_for(make_image_bytes(), tmp_path / attachments.DEFAULT_ATTACHMENT_DIR).exists()
+
+
+@pytest.mark.parametrize("args", [["--spot"], ["--spot", "--download-attachments", "--defer-compression"]])
+def test_spot_refuses_flag_combinations_where_it_could_never_run(monkeypatch, tmp_path, args):
+    log = write_log(tmp_path, LOGGED)
+    monkeypatch.setattr("sys.argv", ["prog", str(log), *args])
+    assert run_topup() == 1

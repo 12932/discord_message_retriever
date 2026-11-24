@@ -43,9 +43,9 @@ def fetch(job, outdir):
     return emotes.download_asset(job, str(outdir), settings())
 
 
-def run_pool(jobs, tmp_path, max_inflight=None):
+def run_pool(jobs, tmp_path, workers=None):
     """Drive a pool over `jobs` to completion and return it."""
-    pool = emotes.EmotePool(tmp_path / "emotes", tmp_path / "stickers", settings(), max_inflight=max_inflight)
+    pool = emotes.EmotePool(tmp_path / "emotes", tmp_path / "stickers", settings(), workers=workers)
     try:
         pool.submit(jobs)
         pool.finish()
@@ -522,6 +522,23 @@ def test_staging_files_and_dotfiles_are_not_stored_assets(stub_fetch, tmp_path):
     assert len(calls) == 1
 
 
+def test_the_directory_scan_clears_staging_files_a_killed_run_left(stub_fetch, tmp_path):
+    """A hard kill mid-write skips the finally; the next run's scan cleans up after it."""
+    (tmp_path / "emotes").mkdir()
+    abandoned = tmp_path / "emotes" / f"a_{STATIC_ID}.png.4242.part"
+    abandoned.write_bytes(b"torso")
+    over_an_hour_ago = time.time() - emotes.STALE_PARTIAL_AGE - 60
+    os.utime(abandoned, (over_an_hour_ago, over_an_hour_ago))
+    live = tmp_path / "emotes" / f"b_{ANIMATED_ID}.gif.4343.part"
+    live.write_bytes(b"a concurrent run, mid-write")
+    stub_fetch({emote_url(STATIC_ID, "png"): PNG})
+
+    run_pool([emotes.emote_job(STATIC_ID, "a", False)], tmp_path)
+
+    assert not abandoned.exists()
+    assert live.exists(), "a staging file young enough to be live is not ours to remove"
+
+
 def test_an_absent_directory_holds_nothing():
     assert emotes.AssetDirectory("/nonexistent/nowhere").holds("123") is None
 
@@ -664,7 +681,7 @@ def test_nothing_is_created_when_nothing_is_submitted(tmp_path):
     assert not (tmp_path / "stickers").exists()
 
 
-def test_inflight_downloads_are_bounded(monkeypatch, tmp_path):
+def test_concurrent_downloads_never_exceed_the_worker_count(monkeypatch, tmp_path):
     state = {"now": 0, "high": 0}
     lock = threading.Lock()
 
@@ -680,7 +697,7 @@ def test_inflight_downloads_are_bounded(monkeypatch, tmp_path):
     monkeypatch.setattr(emotes, "download_asset", tracking)
     jobs = [emotes.emote_job(f"{1000000000000000000 + n}", "e", False) for n in range(12)]
 
-    run_pool(jobs, tmp_path, max_inflight=2)
+    run_pool(jobs, tmp_path, workers=2)
 
     assert state["high"] <= 2
 

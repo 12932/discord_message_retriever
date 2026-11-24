@@ -48,6 +48,7 @@ import contextlib
 import functools
 import hashlib
 import io
+import itertools
 import json
 import os
 import queue
@@ -62,7 +63,7 @@ import uuid
 from array import array
 from bisect import bisect_left
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED
 from concurrent.futures import wait as futures_wait
 from dataclasses import dataclass
 
@@ -70,6 +71,8 @@ import httpx
 from alive_progress import alive_bar
 from loguru import logger
 from PIL import Image
+
+from discord_message_retriever import bounded
 
 # Squoosh's "effort" slider counts the other way from Pillow's `speed`: effort 8 is
 # speed 2. Quality maps straight through. These are the settings validated by eye on
@@ -84,7 +87,9 @@ DEFAULT_MAX_BYTES = 50 * 1024 * 1024
 # Attachments are fetched straight from the CDN, where the `hm` HMAC in the query string
 # is the credential. No Discord token is involved, which is what lets the download
 # threads and the compress subprocesses work without any shared session state.
-CDN_TIMEOUT = httpx.Timeout(connect=5.0, read=30.0, write=30.0, pool=30.0)
+# `read` bounds a silent connection - no bytes at all - per attempt. A connection that
+# trickles bytes resets it forever, which is what bounded.Deadline exists to catch.
+CDN_TIMEOUT = httpx.Timeout(connect=5.0, read=20.0, write=20.0, pool=20.0)
 DOWNLOAD_CHUNK = 64 * 1024
 
 # How many attempts one CDN fetch gets before it is recorded as failed. A multi-day run
@@ -102,11 +107,13 @@ DOWNLOAD_RETRY_CAP = 8.0
 # which is the property that keeps the walk from ever waiting on this pool.
 DEFAULT_DOWNLOAD_WORKERS = 8
 
-# How many downloads may be in flight (running or queued) before submit() blocks the
-# walk. The bound exists for the pathological case - a stalled CDN under a fast walk -
-# where an unbounded queue would quietly accumulate jobs whose signed URLs are ageing.
-# In normal operation it is never reached.
-DEFAULT_DOWNLOAD_INFLIGHT = 4 * DEFAULT_DOWNLOAD_WORKERS
+# submit() never blocks: a job that cannot start yet simply queues, so a slow or stalled
+# CDN can never stall the message walk behind it. A queued job is a few hundred bytes and
+# its signed URL is good for about a day, so the queue costs nothing worth bounding - but
+# a growing one is worth saying out loud, once it passes this many and then at most
+# every BACKLOG_WARN_INTERVAL seconds.
+BACKLOG_WARN_AT = 16 * DEFAULT_DOWNLOAD_WORKERS
+BACKLOG_WARN_INTERVAL = 60.0
 
 # How long an abandoned run waits for downloads already in flight. The rescue file is
 # written before this wait begins, so giving up on them loses nothing; letting them land
@@ -116,10 +123,22 @@ DOWNLOAD_ABANDON_GRACE = 10.0
 # ffmpeg gets one shot at producing a frame. Reading a frame means range-requesting a
 # small prefix of the file, so anything slower than this is a stall, not real work.
 FFMPEG_TIMEOUT = 120
+# How often a running ffmpeg is checked against its deadline and the pool's stop flag.
+FFMPEG_POLL = 0.25
 
 # How old a staging file must be before it is assumed abandoned. A `.part` being written
 # right now is minutes old at most; an hour is far past any live writer.
 STALE_PARTIAL_AGE = 60 * 60
+
+# The longest the compress stage waits on its workers before looking up again. Bounded so
+# a Ctrl-C is acted on promptly however long the encode in hand takes, including where a
+# blocking wait cannot be interrupted at all.
+COMPRESS_POLL = 0.5
+
+# How long an interrupted compress stage waits for the workers it killed to exit. A
+# process that is still exiting holds its files open, and Windows will not delete an open
+# file - so this is what lets the interrupt remove what they were writing.
+WORKER_REAP_TIMEOUT = 5.0
 
 # Discord leaves content_type null on a fair number of older uploads - in one 19,835
 # message log, 15 of the 16 such attachments were video. Falling back to the extension is
@@ -144,6 +163,12 @@ DEFAULT_ATTACHMENT_DIR = "attachments"
 # Blobs live one level down, so the store can hold its own subdirectories without them
 # being mistaken for attachments by anything that lists the top level.
 BLOB_DIR = "blobs"
+
+# Writes into the store are staged here, not beside the blob they will become. The blob
+# tree is 256 shards that grow without limit, so a staging file abandoned beside its blob
+# could only be found again by walking the whole store; here, finding every one of them is
+# one listing of a directory that holds nothing but writes in progress.
+STAGING_DIR = ".staging"
 
 # Pillow's format names are not all usable as suffixes. Only the ones that differ need
 # listing; anything else becomes its lowercased format name.
@@ -336,6 +361,30 @@ def spooled_files(outdir):
     return [os.path.join(directory, name) for name in names if not name.endswith(".part") and not name.startswith(".")]
 
 
+def largest_first(paths):
+    """`paths` reordered so the slowest encodes are handed out first.
+
+    With one libaom thread per encode, a sweep's wall time is set by whichever large image
+    is still running after the rest have finished - on a many-core machine most cores sit
+    idle through that tail. Starting the big ones first lets the small ones fill in around
+    them. Pixel count, read from the header without decoding, predicts encode time far
+    better than file size (a small JPEG can hold more pixels than a large PNG); size is
+    only the fallback for anything Pillow cannot open.
+    """
+
+    def cost(path):
+        try:
+            with Image.open(path) as image:
+                return image.width * image.height
+        except Exception:  # noqa: BLE001 - an unreadable file still needs a place in line
+            try:
+                return os.path.getsize(path)
+            except OSError:
+                return 0
+
+    return sorted(paths, key=cost, reverse=True)
+
+
 # --- content addressing ---------------------------------------------------------------
 
 
@@ -371,6 +420,11 @@ def blob_path(digest, ext, outdir):
     list, and the archive is planned to be a thousand times larger.
     """
     return os.path.join(blob_dir(outdir), digest[:2], f"{digest}{ext}")
+
+
+def staging_dir(outdir):
+    """Where writes into the blob store are staged before they are published."""
+    return os.path.join(outdir, STAGING_DIR)
 
 
 def resolve_blob(digest, source_ext, outdir):
@@ -430,9 +484,9 @@ class AttachmentIndex:
 
       - Entries are appended *after* the bytes are committed, never before. A crash
         therefore leaves a blob nobody claims - detectable, bytes intact - rather than a
-        claim with no blob, which resume would trust forever. The exposure is bounded by
-        the in-flight download limit rather than by the length of the run, because results
-        are drained once per page of messages.
+        claim with no blob, which resume would trust forever. The exposure is what finished
+        since the last page rather than the length of the run, because results are drained
+        once per page of messages.
       - It is authoritative for attribution but only advisory for resume. A missing entry
         costs a re-download and a re-hash, which the duplicate check then recognises, so a
         corrupt or deleted index costs bandwidth rather than data - and
@@ -559,23 +613,22 @@ def _download(url, max_bytes):
     dead or invalid signed URL, most often) is not retried here: hitting the same URL
     again cannot fix that, only a freshly signed one can.
     """
+    # One wall-clock budget across every attempt and every retry pause: however the CDN
+    # misbehaves, this call returns or raises within it (plus at most one read timeout).
+    deadline = bounded.Deadline()
     for attempt in range(1, DOWNLOAD_MAX_ATTEMPTS + 1):
-        buffer = io.BytesIO()
+        deadline.check()
         try:
             with (
                 httpx.Client(timeout=CDN_TIMEOUT, follow_redirects=True) as client,
                 client.stream("GET", url) as response,
             ):
                 response.raise_for_status()
-                for chunk in response.iter_bytes(DOWNLOAD_CHUNK):
-                    buffer.write(chunk)
-                    if buffer.tell() > max_bytes:
-                        return None
-            return buffer.getvalue()
+                return bounded.read_capped(response, max_bytes, deadline, DOWNLOAD_CHUNK)
         except httpx.TransportError:
             if attempt == DOWNLOAD_MAX_ATTEMPTS:
                 raise
-            time.sleep(min(DOWNLOAD_RETRY_BASE * 2 ** (attempt - 1), DOWNLOAD_RETRY_CAP))
+            bounded.pause(min(DOWNLOAD_RETRY_BASE * 2 ** (attempt - 1), DOWNLOAD_RETRY_CAP, max(deadline.remaining(), 0)))
 
 
 def _first_frame_png(source, stdin_bytes=None):
@@ -591,17 +644,33 @@ def _first_frame_png(source, stdin_bytes=None):
         command = ["ffmpeg", "-loglevel", "error", "-i", "pipe:0"]
     command += ["-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "pipe:1"]
 
-    result = subprocess.run(
+    # Popen rather than run(timeout=...): the wait is sliced so a stopping pool kills
+    # ffmpeg within a fraction of a second instead of sitting out the whole timeout.
+    process = subprocess.Popen(
         command,
-        input=stdin_bytes,
-        capture_output=True,
-        timeout=FFMPEG_TIMEOUT,
-        check=False,
+        stdin=subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
     )
-    if result.returncode != 0 or not result.stdout:
-        detail = result.stderr.decode("utf-8", errors="replace").strip().splitlines()
-        raise RuntimeError(detail[-1] if detail else f"ffmpeg exited {result.returncode}")
-    return result.stdout
+    deadline = bounded.Deadline(FFMPEG_TIMEOUT)
+    pending_input = stdin_bytes
+    try:
+        while True:
+            try:
+                stdout, stderr = process.communicate(input=pending_input, timeout=FFMPEG_POLL)
+                break
+            except subprocess.TimeoutExpired:
+                pending_input = None  # already being written; communicate() keeps feeding it
+                deadline.check("ffmpeg frame extraction")
+    except BaseException:
+        process.kill()
+        with contextlib.suppress(Exception):
+            process.communicate(timeout=5)
+        raise
+    if process.returncode != 0 or not stdout:
+        detail = stderr.decode("utf-8", errors="replace").strip().splitlines()
+        raise RuntimeError(detail[-1] if detail else f"ffmpeg exited {process.returncode}")
+    return stdout
 
 
 def _normalise(image):
@@ -621,16 +690,15 @@ def _normalise(image):
 def _ensure_parent(path):
     """Create the directory `path` will be written into.
 
-    Called before the staging file is opened, not just before the commit: blob names are
-    sharded, so `blobs/3f/` may not exist yet and the staging file lives right beside the
-    name it will take.
+    Called on the staging file before it is opened; _commit makes the destination's own
+    directory, since a blob's shard (`blobs/3f/`) may not exist yet either.
     """
     parent = os.path.dirname(path)
     if parent:
         os.makedirs(parent, exist_ok=True)
 
 
-def _unique_partial(destination):
+def _unique_partial(destination, staging=None):
     """The staging name a write to `destination` goes through, unique to this writer.
 
     Content addressing makes the final name a pure function of the bytes, so two writers
@@ -639,8 +707,23 @@ def _unique_partial(destination):
     {message_id}_{attachment_id} and were unique per job; it is not enough now, because
     two download threads in one process can hold identical bytes, stage into one file,
     and leave the loser renaming something that is no longer there.
+
+    It lives in `staging` when given, beside `destination` otherwise - either way on the
+    same filesystem, which is what keeps the publish atomic. The pid comes first in the
+    suffix so an interrupted run can tell its killed workers' files from anyone else's;
+    see _partial_owner.
     """
-    return f"{destination}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.part"
+    directory = os.path.dirname(destination) if staging is None else staging
+    name = f"{os.path.basename(destination)}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.part"
+    return os.path.join(directory, name)
+
+
+def _partial_owner(name):
+    """The pid that wrote the staging file called `name`, or None if it is not one."""
+    parts = name.rsplit(".", 4)
+    if len(parts) == 5 and parts[4] == "part" and parts[1].isdigit():
+        return int(parts[1])
+    return None
 
 
 def _commit(partial, destination):
@@ -674,15 +757,15 @@ def _commit(partial, destination):
     return True
 
 
-def _encode_avif(raw, destination, settings):
+def _encode_avif(raw, destination, settings, staging=None):
     """Decode `raw` and write it to `destination` as AVIF, atomically.
 
     The encode lands in a staging file and only a completed one is published. A final
     name must never hold a torso - a graceful failure can clean up after itself, but
     nothing cleans up after a SIGKILL or a power cut except never claiming the name early.
     """
-    _ensure_parent(destination)
-    partial = _unique_partial(destination)
+    partial = _unique_partial(destination, staging)
+    _ensure_parent(partial)
     try:
         with Image.open(io.BytesIO(raw)) as image:
             prepared = _normalise(image)
@@ -700,13 +783,13 @@ def _encode_avif(raw, destination, settings):
         _discard(partial)
 
 
-def _write_bytes(raw, destination):
+def _write_bytes(raw, destination, staging=None):
     """Write `raw` to `destination` atomically, for the same reason _encode_avif does.
 
     Returns True if this call created the file, False if an equal one already existed.
     """
-    _ensure_parent(destination)
-    partial = _unique_partial(destination)
+    partial = _unique_partial(destination, staging)
+    _ensure_parent(partial)
     try:
         with open(partial, "wb") as handle:
             handle.write(raw)
@@ -728,7 +811,7 @@ def _remove_quietly(path):
         os.remove(path)
 
 
-def _encode_or_reason(raw, destination, settings):
+def _encode_or_reason(raw, destination, settings, staging=None):
     """AVIF-encode `raw` into `destination`.
 
     Returns None on success, or a description of why it could not be done. Pillow gets
@@ -742,7 +825,7 @@ def _encode_or_reason(raw, destination, settings):
 
     for source in sources:
         try:
-            _encode_avif(source(), destination, settings)
+            _encode_avif(source(), destination, settings, staging)
             return None
         except Exception as exc:  # noqa: BLE001 - the reason is the return value
             # The encode is atomic, so a failure leaves nothing at the final name.
@@ -831,7 +914,7 @@ def download_attachment(job, outdir, settings):
             return job, STATUS_DOWNLOADED if created else STATUS_DEDUPED, "", record
 
         # Nothing to compress, so this is its own final form.
-        created = _write_bytes(raw, blob_path(digest, source_ext, outdir))
+        created = _write_bytes(raw, blob_path(digest, source_ext, outdir), staging_dir(outdir))
         return job, STATUS_OK if created else STATUS_DEDUPED, "", record
 
     except Exception as exc:  # noqa: BLE001 - a bad attachment must not end the run
@@ -860,11 +943,11 @@ class DownloadPool:
     garble the live bar.
     """
 
-    def __init__(self, outdir, settings, workers=None, max_inflight=None, fetch_message=None):
+    def __init__(self, outdir, settings, workers=None, fetch_message=None):
         self._outdir = os.path.normpath(outdir)
         self._settings = settings
         self._workers = workers or DEFAULT_DOWNLOAD_WORKERS
-        self._slots = threading.BoundedSemaphore(max_inflight or DEFAULT_DOWNLOAD_INFLIGHT)
+        self._backlog_warned_at = 0.0
         # channel_id, message_id -> message, or None. Optional: without it a failed job is
         # just recorded as failed, exactly as before. See _tally for why refreshing runs
         # here on the caller's thread rather than on a pool thread.
@@ -895,16 +978,15 @@ class DownloadPool:
     # -- feeding -----------------------------------------------------------------------
 
     def submit(self, jobs):
-        """Hand a message's attachments to the pool, blocking only if it is saturated.
+        """Hand a message's attachments to the pool. Never blocks.
 
-        Downloads drain much faster than the rate-limited walk produces them, so the
-        block is for the pathological case: a stalled CDN must stop the walk rather than
-        let it sprint ahead accumulating URLs that expire in the queue.
+        A job that cannot start yet queues behind the running ones, so however slow the
+        CDN is, the walk carries on at Discord's pace and never waits here. A growing
+        queue is reported (see _warn_if_behind) rather than silently throttled.
 
-        A KeyboardInterrupt can land anywhere in here - including while waiting for a
-        slot - so anything not yet handed over is recorded as orphaned before the
-        exception is allowed out. Those URLs are live and unspent; losing them would be
-        the one unrecoverable failure in the design.
+        A KeyboardInterrupt can still land anywhere in here, so anything not yet handed
+        over is recorded as orphaned before the exception is allowed out. Those URLs are
+        live and unspent; losing them would be the one unrecoverable failure in the design.
         """
         if not jobs:
             return
@@ -939,18 +1021,26 @@ class DownloadPool:
             self._warned_ffmpeg = True
             logger.warning("ffmpeg not found on PATH - video attachments will be skipped")
 
-        self._slots.acquire()
-        try:
-            future = self._pool.submit(download_attachment, job, self._outdir, self._settings)
-        except BaseException:
-            self._slots.release()
-            raise
+        future = self._pool.submit(download_attachment, job, self._outdir, self._settings)
         # Registered before the callback: a job that finishes instantly invokes
         # _on_done synchronously, and it must find itself in _pending.
         with self._lock:
             self._pending[future] = job
         self.submitted += 1
         future.add_done_callback(functools.partial(self._on_done, job))
+        self._warn_if_behind()
+
+    def _warn_if_behind(self):
+        """Say so when downloads are falling behind the walk. Caller's thread only."""
+        queued = self._pool.backlog()
+        now = time.monotonic()
+        if queued >= BACKLOG_WARN_AT and now - self._backlog_warned_at >= BACKLOG_WARN_INTERVAL:
+            self._backlog_warned_at = now
+            logger.warning(
+                f"Attachment downloads are behind the walk: {queued:,} queued behind {self._workers} running "
+                f"(slow CDN or network). The walk carries on; every download has a deadline, and anything "
+                f"still queued at a Ctrl-C goes to the rescue file."
+            )
 
     def _ensure_index(self):
         """The index, read from disk on first use.
@@ -968,12 +1058,12 @@ class DownloadPool:
     def _ensure_pool(self):
         if self._pool is None:
             os.makedirs(self._outdir, exist_ok=True)
-            self._pool = ThreadPoolExecutor(max_workers=self._workers, thread_name_prefix="attachment-dl")
+            sweep_abandoned_partials(self._outdir)
+            self._pool = bounded.DaemonPool(self._workers, "attachment-dl")
             logger.info(f"Downloading attachments into {self._outdir} using {self._workers} download thread(s)")
 
     def _on_done(self, job, future):
         """Runs on a pool thread. Bookkeeping only - no logging, no bar, no file I/O."""
-        self._slots.release()
         with self._lock:
             self._pending.pop(future, None)
         if future.cancelled():
@@ -1093,10 +1183,11 @@ class DownloadPool:
     def finish(self):
         """Wait for everything already submitted.
 
-        This is only the tail - at most the in-flight bound, because the walk can never
-        run further ahead than that - so it is seconds, not hours. Opens its own bar
-        only when there is something to wait for and no live bar to report to. Lets
-        KeyboardInterrupt out, so the caller can fall through to abandon().
+        Bounded, never open-ended: every download carries its own deadline (see
+        bounded.Deadline), so this is the queue's length times at most that. Usually it is
+        seconds. Opens its own bar only when there is something to wait for and no live
+        bar to report to. Lets KeyboardInterrupt out, so the caller can fall through to
+        abandon(), which does not wait on anything stuck.
         """
         self.drain_results()
         with self._lock:
@@ -1134,9 +1225,11 @@ class DownloadPool:
         the rescue file cost nothing: load_jobs dedupes and finished files are skipped,
         so recording everything unresolved is the conservative and correct choice.
 
-        Threads cannot be killed, so a download stalled past the grace is left to hit
-        its own httpx timeout; its job is already in the rescue file either way.
-        Returns the rescue path, or None if nothing was unresolved.
+        After the grace, downloads still running are told to stop: each gives up at its
+        next chunk, and a running ffmpeg is killed. One stuck in a silent socket read
+        cannot be interrupted, but it no longer matters - the pool's threads are daemons,
+        so the process exits without waiting for them, and the job is in the rescue file
+        either way. Returns the rescue path, or None if nothing was unresolved.
         """
         self._closed = True
         with self._lock:
@@ -1161,6 +1254,7 @@ class DownloadPool:
             self.drain_results()
 
         if self._pool is not None:
+            self._pool.stop()
             self._pool.shutdown(wait=False, cancel_futures=True)
         return rescue
 
@@ -1170,9 +1264,10 @@ class DownloadPool:
             return [*self._pending.values(), *self._unrun, *self._orphaned]
 
     def close(self):
-        """Shut the pool down and close the files it was appending to. Idempotent."""
+        """Shut the pool down and close the files it was appending to. Idempotent. Never waits."""
         self._closed = True
         if self._pool is not None:
+            self._pool.stop()
             self._pool.shutdown(wait=False, cancel_futures=True)
         if self._failures_handle is not None:
             with contextlib.suppress(OSError):
@@ -1212,9 +1307,16 @@ def compress_spooled(spool_file, outdir, settings):
     a re-run converges: worst case is one redundant re-encode.
     """
     digest = os.path.basename(spool_file)
+    staging = staging_dir(outdir)
     try:
-        with open(spool_file, "rb") as handle:
-            raw = handle.read()
+        try:
+            with open(spool_file, "rb") as handle:
+                raw = handle.read()
+        except FileNotFoundError:
+            # Another run sharing this spool settled it between our listing and now.
+            # Nothing but a settlement deletes a spool entry, so gone means done - and
+            # calling it a failure would fail a run that lost nothing.
+            return spool_file, STATUS_EXISTS, ""
         # The suffix a kept-original would take, from the bytes rather than any filename -
         # the spool entry has no filename left to consult, by design.
         source_ext = sniff_extension(raw)
@@ -1227,7 +1329,7 @@ def compress_spooled(spool_file, outdir, settings):
             _remove_quietly(spool_file)
             return spool_file, STATUS_EXISTS, ""
 
-        reason = _encode_or_reason(raw, blob_path(digest, ".avif", outdir), settings)
+        reason = _encode_or_reason(raw, blob_path(digest, ".avif", outdir), settings, staging)
         if reason is None:
             _remove_quietly(spool_file)
             return spool_file, STATUS_OK, ""
@@ -1235,7 +1337,7 @@ def compress_spooled(spool_file, outdir, settings):
         # Fail safe. The link these bytes came from is long dead, so a conversion that
         # will not work is no reason to lose the attachment: store them whole, under their
         # own extension, and never retry it.
-        _write_bytes(raw, blob_path(digest, source_ext, outdir))
+        _write_bytes(raw, blob_path(digest, source_ext, outdir), staging)
         _remove_quietly(spool_file)
         return spool_file, STATUS_ORIGINAL, reason
 
@@ -1250,65 +1352,148 @@ def _compress_worker(args):
 
 
 def _stop_pool_now(pool):
-    """Tear a process pool down without waiting for in-flight encodes.
+    """Tear a process pool down without waiting for in-flight encodes. Returns their pids.
 
     The children are snapshotted first because ProcessPoolExecutor.shutdown() nulls its
     _processes dict even with wait=False. Killing mid-encode is safe - every write is
     staged as .part and renamed, so a killed worker leaves litter, never a torso under
-    a final name. Under the test suite the pool is thread-based and has no _processes,
-    in which case there is nothing to kill and the running task simply finishes.
+    a final name - and the killed children are reaped before returning, so the caller can
+    clear that litter away. Under the test suite the pool is thread-based and has no
+    _processes, in which case there is nothing to kill and the running task simply
+    finishes.
     """
     survivors = list((getattr(pool, "_processes", None) or {}).values())
+    pids = {process.pid for process in survivors}
     pool.shutdown(wait=False, cancel_futures=True)
     for process in survivors:
         if process.is_alive():
             process.kill()
+    for process in survivors:
+        # The executor's own management thread may be reaping these too.
+        with contextlib.suppress(ValueError, OSError):
+            process.join(timeout=WORKER_REAP_TIMEOUT)
+    return pids
 
 
-def run_compress_phase(outdir, settings):
+def _clear_already_encoded(files, outdir, counts):
+    """Settle every spool entry whose AVIF is already stored; return the ones left to encode.
+
+    A blob from `--spot`, or from a run stopped between its write and the spool delete, is
+    found by its digest alone - one stat, no read - so clearing these here keeps them out
+    of the pool, and out of the progress bar, whose count and rate should be real encodes.
+    A kept-original blob needs the bytes sniffed to name it, so compress_spooled still
+    catches that rarer case itself.
+    """
+    remaining = []
+    for spool_file in files:
+        if os.path.exists(blob_path(os.path.basename(spool_file), ".avif", outdir)):
+            _remove_quietly(spool_file)
+            counts[STATUS_EXISTS] += 1
+        else:
+            remaining.append(spool_file)
+    if counts[STATUS_EXISTS]:
+        logger.info(f"Cleared {counts[STATUS_EXISTS]} spooled attachment(s) already compressed (by --spot or an earlier run)")
+    return remaining
+
+
+def run_compress_phase(outdir, settings, order=None):
     """Encode everything in the spool into `outdir`, leaving the spool empty.
+
+    `order`, if given, reorders the spool listing before work is handed out - see
+    largest_first. Without it the order is the directory's, which is fine for a handful of
+    workers and costs a long idle tail on a many-core machine.
 
     Returns a Counter of statuses. Fully resumable: nothing here touches the network,
     spool files are deleted only after their bytes exist under a final name, and a
-    KeyboardInterrupt propagates to the caller after the pool is stopped - re-running
-    (or `discord-attachment-compress` later) picks up exactly where this stopped.
+    KeyboardInterrupt propagates to the caller after the pool is stopped and what its
+    workers were writing is removed - re-running (or `discord-attachment-compress` later)
+    picks up exactly where this stopped.
     """
     # Imported lazily so importing this module does not pull in multiprocessing, and so
     # the test suite can swap the pool for threads.
     from concurrent.futures import ProcessPoolExecutor
 
     counts = Counter()
-    _sweep_stale_partials(spool_dir(outdir))
-    files = spooled_files(outdir)
+    sweep_abandoned_partials(outdir)
+    files = _clear_already_encoded(spooled_files(outdir), outdir, counts)
     if not files:
+        _remove_spool_dir_if_empty(outdir)
         return counts
+    if order is not None:
+        files = order(files)
 
     workers = settings.workers or (os.cpu_count() or 4)
     workers = max(1, min(workers, len(files)))
     os.makedirs(outdir, exist_ok=True)
     logger.info(f"Compressing {len(files)} spooled attachment(s) into {outdir} using {workers} worker(s)")
 
-    tasks = [(path, outdir, settings) for path in files]
+    unsubmitted = iter(files)
     pool = ProcessPoolExecutor(max_workers=workers, initializer=_init_worker)
+
+    def hand_out(count):
+        return {pool.submit(_compress_worker, (path, outdir, settings)) for path in itertools.islice(unsubmitted, count)}
+
     try:
         with alive_bar(total=len(files), title="Compressing") as bar:
-            for path, status, detail in pool.map(_compress_worker, tasks):
-                counts[status] += 1
-                if status == STATUS_ORIGINAL:
-                    # Kept, not lost - but worth saying out loud, since it is the one
-                    # case where an attachment does not get compressed.
-                    logger.info(f"Kept {os.path.basename(path)} uncompressed; would not convert ({detail})")
-                elif status == STATUS_FAILED:
-                    logger.warning(f"Could not compress {path}: {detail}")
-                bar()
+            # Taken in the order they finish, never the order they were handed out. In
+            # submission order - which is what pool.map yields - one large photo near the
+            # head of the list holds back every result behind it: the bar sits at 0/s
+            # while the workers finish dozens, then jumps when that one finally lands.
+            # Two per worker keeps each one fed without the parent in the way, and keeps
+            # both the wait and a Ctrl-C's cancellations small however long the spool.
+            in_flight = hand_out(2 * workers)
+            while in_flight:
+                done, in_flight = futures_wait(in_flight, timeout=COMPRESS_POLL, return_when=FIRST_COMPLETED)
+                for future in done:
+                    path, status, detail = future.result()
+                    counts[status] += 1
+                    if status == STATUS_ORIGINAL:
+                        # Kept, not lost - but worth saying out loud, since it is the one
+                        # case where an attachment does not get compressed.
+                        logger.info(f"Kept {os.path.basename(path)} uncompressed; would not convert ({detail})")
+                    elif status == STATUS_FAILED:
+                        logger.warning(f"Could not compress {path}: {detail}")
+                    bar()
+                in_flight |= hand_out(len(done))
     except KeyboardInterrupt:
-        _stop_pool_now(pool)
+        # Every worker we just killed was mid-encode, so each left a staging file that is
+        # certainly abandoned rather than merely old. Clearing them now means a Ctrl-C
+        # leaves nothing behind; without it they waited an hour for the age sweep.
+        _discard_partials_of(_stop_pool_now(pool), staging_dir(outdir))
         raise
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
         _remove_spool_dir_if_empty(outdir)
 
     return counts
+
+
+def sweep_abandoned_partials(outdir):
+    """Delete staging files left by killed runs, everywhere this store stages writes.
+
+    Downloads stage in the spool, beside what they spool; blobs stage in the store's
+    staging directory. Neither grows with the store - one holds only what awaits
+    compression, the other only writes in progress - so this is cheap enough to run as
+    each stage starts. That is what makes a hard kill, a power cut or a closed terminal
+    cost an hour of litter rather than litter forever.
+    """
+    for directory in (spool_dir(outdir), staging_dir(outdir)):
+        _sweep_stale_partials(directory)
+
+
+def _discard_partials_of(pids, directory):
+    """Remove the staging files in `directory` written by any process in `pids`.
+
+    Only for processes known to be dead, which is the one case where a staging file is
+    certainly abandoned whatever its age. Matching on the writer's pid is what keeps a
+    concurrent run's files - alive, and not ours to touch - out of it.
+    """
+    if not pids:
+        return
+    with contextlib.suppress(OSError):
+        for entry in os.scandir(directory):
+            if _partial_owner(entry.name) in pids:
+                _discard(entry.path)
 
 
 def _sweep_stale_partials(directory, max_age=STALE_PARTIAL_AGE):
@@ -1589,10 +1774,12 @@ def _build_fetch_message():
     most rescues run well within that - so the common case never touches the network here
     at all; without a token, only a job whose link has already died gives up refreshable.
     """
-    token = os.environ.get("DISCORD_TOKEN")
+    from discord_message_retriever import envfile
+
+    token = envfile.get("DISCORD_TOKEN")
     if not token:
         logger.warning(
-            "No DISCORD_TOKEN set - a job whose link has already expired cannot be "
+            "No DISCORD_TOKEN set (environment or .env) - a job whose link has already expired cannot be "
             "refreshed via the Discord API, only recorded as failed again."
         )
         return None
@@ -1649,23 +1836,40 @@ def compress_main():
     there is no deadline here - this can run days after the retrieval, be interrupted
     with Ctrl-C at any point, and re-run until it reports an empty spool.
     """
+    # Imported here, not at the top: spot.py is the only module that needs the optional
+    # `spot` extra, and its own imports of boto3 and cryptography are deferred too.
+    from . import spot
+
     parser = argparse.ArgumentParser(
         description=(
             "Compress downloaded attachments waiting in the spool directory "
-            "(<attachment-dir>_to_be_compressed) into their final AVIF form. Local-only "
-            "and fully resumable: interrupt it whenever, re-run it whenever."
+            "(<attachment-dir>_to_be_compressed) into their final AVIF form. Fully "
+            "resumable: interrupt it whenever, re-run it whenever. With --spot, the images "
+            "are encoded on an EC2 Spot instance first and only the remainder locally."
         )
     )
     add_tuning_arguments(parser)
+    spot.add_spot_arguments(parser)
     args = parser.parse_args()
     validate_arguments(args)
+    if args.spot and not args.spot_log:
+        logger.error("--spot needs --spot-log: the log whose attachment URLs filled the spool")
+        sys.exit(1)
 
     if not spooled_files(args.attachment_dir):
         logger.info(f"Nothing awaiting compression in {spool_dir(args.attachment_dir)}")
         return
 
+    settings = settings_from_args(args)
     try:
-        counts = run_compress_phase(args.attachment_dir, settings_from_args(args))
+        # Built only for --spot: a DISCORD_TOKEN lets expired URLs be re-signed rather than left local.
+        fetch_message = _build_fetch_message() if args.spot else None
+        spot.run_best_effort(args.attachment_dir, settings, args, args.spot_log, fetch_message=fetch_message)
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+    try:
+        counts = run_compress_phase(args.attachment_dir, settings)
     except KeyboardInterrupt:
         logger.warning("Interrupted - nothing is lost; re-run to continue where this stopped")
         sys.exit(130)

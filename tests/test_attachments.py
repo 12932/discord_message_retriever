@@ -9,6 +9,8 @@ encodes) and together, because the seam between them - the spool directory - is 
 where an interrupt is allowed to land.
 """
 
+import contextlib
+import dataclasses
 import io
 import json
 import os
@@ -672,7 +674,7 @@ def test_a_compression_failure_leaves_the_spool_entry_for_retry(tmp_path, settin
 
     with pytest.MonkeyPatch.context() as broken:
 
-        def blow_up(raw, destination, settings_):
+        def blow_up(raw, destination, settings_, staging=None):
             raise OSError("disk on fire")
 
         broken.setattr(attachments, "_encode_or_reason", blow_up)
@@ -708,6 +710,166 @@ def test_successful_writes_leave_no_part_files(tmp_path, settings, stub_download
     assert status == attachments.STATUS_OK
     assert [p.name for p in (outdir / attachments.BLOB_DIR).rglob("*") if p.is_file()] == [blob_for(payload, outdir).name]
     assert list((tmp_path / "att_to_be_compressed").iterdir()) == []
+
+
+# --- staging files: where they live and what clears them ------------------------------
+
+
+def _stage_and_hang(staging):
+    """A compress worker caught mid-encode: its staging file is open and never finishes."""
+    partial = attachments._unique_partial(os.path.join(staging, "blob.avif"), staging)
+    with open(partial, "wb") as handle:
+        handle.write(b"half an encode")
+        handle.flush()
+        time.sleep(120)
+
+
+def test_blobs_are_staged_in_one_directory_not_beside_their_shard(tmp_path, settings, monkeypatch):
+    """An abandoned staging file must be findable without walking all 256 shards."""
+    payload = make_image_bytes()
+    outdir = tmp_path / "att"
+    spool = spool_for(payload, outdir)
+    spool.parent.mkdir(parents=True)
+    spool.write_bytes(payload)
+    staged = []
+    real_commit = attachments._commit
+    monkeypatch.setattr(attachments, "_commit", lambda partial, dest: (staged.append(partial), real_commit(partial, dest))[1])
+
+    _, status, _ = attachments.compress_spooled(str(spool), str(outdir), settings)
+
+    assert status == attachments.STATUS_OK
+    assert [pathlib.Path(partial).parent for partial in staged] == [outdir / attachments.STAGING_DIR]
+    assert blob_for(payload, outdir).exists()
+    assert list((outdir / attachments.STAGING_DIR).iterdir()) == []
+
+
+def test_a_staging_name_records_the_pid_that_wrote_it(tmp_path):
+    """The contract _discard_partials_of relies on, for blob and spool names alike."""
+    for destination in (tmp_path / f"{'a' * 64}.avif", tmp_path / ("b" * 64)):
+        partial = attachments._unique_partial(str(destination), str(tmp_path / "staging"))
+        assert attachments._partial_owner(os.path.basename(partial)) == os.getpid()
+    assert attachments._partial_owner(f"{'a' * 64}.avif") is None
+    assert attachments._partial_owner("notes.txt") is None
+
+
+def _abandon(path):
+    """Write a staging file old enough that no live writer could still own it."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"a torso")
+    over_an_hour_ago = time.time() - attachments.STALE_PARTIAL_AGE - 60
+    os.utime(path, (over_an_hour_ago, over_an_hour_ago))
+
+
+def test_the_compress_stage_sweeps_what_a_killed_run_left(tmp_path, settings):
+    outdir = tmp_path / "att"
+    abandoned = [
+        outdir / attachments.STAGING_DIR / f"{'a' * 64}.avif.1.2.abcd1234.part",
+        pathlib.Path(attachments.spool_dir(str(outdir))) / f"{'b' * 64}.1.2.abcd1234.part",
+    ]
+    for path in abandoned:
+        _abandon(path)
+    live = outdir / attachments.STAGING_DIR / f"{'c' * 64}.avif.3.4.abcd1234.part"
+    live.write_bytes(b"a concurrent run, mid-encode")
+
+    attachments.run_compress_phase(str(outdir), settings)
+
+    assert not any(path.exists() for path in abandoned)
+    assert live.exists(), "a staging file young enough to be live is not ours to remove"
+
+
+def test_the_download_stage_sweeps_what_a_killed_run_left(tmp_path, settings, stub_download):
+    """Downloads stage too, and a run that only ever defers compression must still clean up."""
+    outdir = tmp_path / "att"
+    abandoned = outdir / attachments.STAGING_DIR / f"{'a' * 64}.mp3.1.2.abcd1234.part"
+    _abandon(abandoned)
+    stub_download({job()["url"]: make_image_bytes()})
+
+    pool = attachments.DownloadPool(str(outdir), settings)
+    try:
+        pool.submit([job()])
+        pool.finish()
+    finally:
+        pool.close()
+
+    assert not abandoned.exists()
+
+
+def test_an_interrupt_removes_what_its_killed_workers_were_writing(tmp_path):
+    """Ctrl-C mid-encode must leave nothing behind, not even for the hour the sweep waits.
+
+    Real processes, because this is about real ones: the workers are killed, and on Windows
+    a file a dying process still holds open cannot be deleted until it has been reaped.
+    """
+    from concurrent.futures import ProcessPoolExecutor
+
+    staging = tmp_path / attachments.STAGING_DIR
+    staging.mkdir()
+    # A concurrent run's: young, alive, and written by a process this one did not kill.
+    theirs = staging / f"{'c' * 64}.avif.{os.getpid()}.1.abcd1234.part"
+    theirs.write_bytes(b"someone else's encode")
+
+    pool = ProcessPoolExecutor(max_workers=1, initializer=attachments._init_worker)
+    pool.submit(_stage_and_hang, str(staging))
+    deadline = time.monotonic() + 60
+    while len(list(staging.iterdir())) < 2:
+        assert time.monotonic() < deadline, "the worker never started writing"
+        time.sleep(0.05)
+
+    attachments._discard_partials_of(attachments._stop_pool_now(pool), str(staging))
+
+    assert [path.name for path in staging.iterdir()] == [theirs.name]
+
+
+def test_compress_progress_counts_each_file_as_it_finishes(tmp_path, settings, threaded_pool, monkeypatch):
+    """A slow encode must not hold back the results of the quick ones behind it.
+
+    The slow one is handed out first and refuses to finish until every other result has
+    reached the bar. Reported in submission order, that can never happen.
+    """
+    outdir = tmp_path / "att"
+    for n in range(4):
+        payload = make_image_bytes(size=(8 + n, 8))
+        spool = spool_for(payload, outdir)
+        spool.parent.mkdir(parents=True, exist_ok=True)
+        spool.write_bytes(payload)
+    slow = os.path.basename(attachments.spooled_files(str(outdir))[0])
+    ticks = []
+    rest_reported = threading.Event()
+
+    @contextlib.contextmanager
+    def watching_bar(total, title):
+        def tick():
+            ticks.append(title)
+            if len(ticks) == total - 1:
+                rest_reported.set()
+
+        yield tick
+
+    real_encode = attachments._encode_or_reason
+    held = {}
+
+    def slow_first(raw, destination, settings_, staging=None):
+        if digest_for(raw) == slow:
+            held["until_the_rest_were_reported"] = rest_reported.wait(timeout=5)
+        return real_encode(raw, destination, settings_, staging)
+
+    monkeypatch.setattr(attachments, "alive_bar", watching_bar)
+    monkeypatch.setattr(attachments, "_encode_or_reason", slow_first)
+
+    counts = attachments.run_compress_phase(str(outdir), dataclasses.replace(settings, workers=4))
+
+    assert counts[attachments.STATUS_OK] == 4
+    assert held["until_the_rest_were_reported"], "finished results waited behind a slower one"
+
+
+def test_a_spool_entry_another_run_settled_is_not_a_failure(tmp_path, settings):
+    """Two runs sharing a spool can both list an entry, and only one can settle it."""
+    outdir = tmp_path / "att"
+    settled_elsewhere = pathlib.Path(attachments.spool_dir(str(outdir))) / ("d" * 64)
+
+    _, status, _ = attachments.compress_spooled(str(settled_elsewhere), str(outdir), settings)
+
+    assert status == attachments.STATUS_EXISTS
 
 
 # --- video, for real ------------------------------------------------------------------
@@ -762,8 +924,8 @@ def test_broken_video_fails_without_killing_the_run(tmp_path, settings):
 # --- the download pool ----------------------------------------------------------------
 
 
-def test_inflight_downloads_are_bounded(tmp_path, monkeypatch, settings):
-    """The walk may never run further ahead than the bound - that is the memory ceiling."""
+def test_concurrent_downloads_never_exceed_the_worker_count(tmp_path, monkeypatch, settings):
+    """However many are queued, only `workers` sockets are ever open at once."""
     lock = threading.Lock()
     state = {"active": 0, "high": 0}
 
@@ -777,7 +939,7 @@ def test_inflight_downloads_are_bounded(tmp_path, monkeypatch, settings):
         return job_, attachments.STATUS_OK, "", None
 
     monkeypatch.setattr(attachments, "download_attachment", tracking_download)
-    pool = attachments.DownloadPool(str(tmp_path / "att"), settings, workers=8, max_inflight=2)
+    pool = attachments.DownloadPool(str(tmp_path / "att"), settings, workers=2)
     try:
         pool.submit([job(attachment_id=str(n)) for n in range(12)])
         pool.finish()
@@ -806,7 +968,7 @@ def test_abandon_rescues_pending_downloads_without_failing_them(tmp_path, monkey
     monkeypatch.setattr(attachments, "DOWNLOAD_ABANDON_GRACE", 0.05)
     outdir = str(tmp_path / "att")
     # One worker: the first job runs and blocks, the rest queue behind it.
-    pool = attachments.DownloadPool(outdir, settings, workers=1, max_inflight=8)
+    pool = attachments.DownloadPool(outdir, settings, workers=1)
     try:
         pool.submit([job(attachment_id=str(n)) for n in range(3)])
         assert started.wait(timeout=5)
@@ -822,27 +984,23 @@ def test_abandon_rescues_pending_downloads_without_failing_them(tmp_path, monkey
 
 
 def test_interrupt_mid_submit_saves_the_jobs_never_handed_over(tmp_path, monkeypatch, settings):
-    """A Ctrl-C while waiting for a slot must not drop the rest of the message's jobs."""
+    """A Ctrl-C partway through handing a message's jobs over must not drop the rest."""
     monkeypatch.setattr(
         attachments,
         "download_attachment",
         lambda job_, outdir, settings_: (job_, attachments.STATUS_OK, "", None),
     )
-    pool = attachments.DownloadPool(str(tmp_path / "att"), settings, max_inflight=8)
+    pool = attachments.DownloadPool(str(tmp_path / "att"), settings)
+    pool._ensure_pool()
+    real_submit, calls = pool._pool.submit, []
 
-    class InterruptedSlots:
-        def __init__(self):
-            self.acquisitions = 0
+    def interrupted_submit(*args):
+        calls.append(args)
+        if len(calls) >= 2:
+            raise KeyboardInterrupt
+        return real_submit(*args)
 
-        def acquire(self, *args, **kwargs):
-            self.acquisitions += 1
-            if self.acquisitions >= 2:
-                raise KeyboardInterrupt
-
-        def release(self):
-            pass
-
-    pool._slots = InterruptedSlots()
+    pool._pool.submit = interrupted_submit
     jobs = [job(attachment_id=str(n)) for n in range(3)]
     try:
         with pytest.raises(KeyboardInterrupt):
@@ -962,6 +1120,30 @@ def test_phase_tallies_every_outcome(tmp_path, settings, stub_download, threaded
         recorded = [json.loads(line) for line in handle]
     assert [entry["attachment_id"] for entry in recorded] == ["2"]
     assert "403" in recorded[0]["error"]
+
+
+def test_compress_phase_clears_already_encoded_entries_before_the_pool(tmp_path, settings, threaded_pool, monkeypatch):
+    outdir = str(tmp_path / "out")
+    done, todo = make_image_bytes(size=(8, 8)), make_image_bytes(size=(9, 8))
+    spool = tmp_path / "out_to_be_compressed"
+    spool.mkdir()
+    for payload in (done, todo):
+        (spool / digest_for(payload)).write_bytes(payload)
+    # As --spot leaves it: the AVIF is in the store, the spool entry not yet cleared.
+    stored = blob_for(done, outdir)
+    stored.parent.mkdir(parents=True)
+    stored.write_bytes(b"\0\0\0\x1cftypavif")
+    handed_out = []
+    real_worker = attachments._compress_worker
+    monkeypatch.setattr(attachments, "_compress_worker", lambda args: handed_out.append(args[0]) or real_worker(args))
+
+    counts = attachments.run_compress_phase(outdir, settings)
+
+    assert counts == {attachments.STATUS_EXISTS: 1, attachments.STATUS_OK: 1}
+    # Only the real encode reached the pool, so the bar counts 1, not 2.
+    assert [os.path.basename(path) for path in handed_out] == [digest_for(todo)]
+    assert attachments.spooled_files(outdir) == []
+    assert stored.read_bytes() == b"\0\0\0\x1cftypavif"  # cleared, never re-encoded
 
 
 def test_phase_is_idempotent(tmp_path, settings, stub_download, threaded_pool):
@@ -1574,7 +1756,7 @@ def test_identical_content_is_encoded_once(tmp_path, settings, stub_download, th
         counting.setattr(
             attachments,
             "_encode_or_reason",
-            lambda raw, dest, s: (encodes.append(dest), real_encode(raw, dest, s))[1],
+            lambda raw, dest, s, staging=None: (encodes.append(dest), real_encode(raw, dest, s, staging))[1],
         )
         counts = attachments.run_attachment_phase(jobs, outdir, settings)
 

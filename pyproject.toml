@@ -25,6 +25,12 @@ discord-attachment-reindex = "discord_message_retriever.attachments:reindex_main
 discord-attachment-verify = "discord_message_retriever.attachments:verify_main"
 discord-emote-download = "discord_message_retriever.emotes:main"
 
+[project.optional-dependencies]
+spot = [
+    "boto3>=1.44.9",
+    "cryptography>=50.0.2",
+]
+
 [build-system]
 requires = ["uv_build>=0.11,<0.13"]
 build-backend = "uv_build"

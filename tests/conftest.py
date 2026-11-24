@@ -19,7 +19,7 @@ import pytest
 from loguru import logger
 from PIL import Image
 
-from discord_message_retriever import attachments, emotes, retriever, throttle
+from discord_message_retriever import attachments, emotes, envfile, retriever, throttle
 
 
 @pytest.fixture(autouse=True)
@@ -30,14 +30,18 @@ def instant_retries(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def no_ambient_discord_token(monkeypatch):
+def no_ambient_discord_token(monkeypatch, tmp_path_factory):
     """Tests must never depend on, or accidentally exercise, a real DISCORD_TOKEN.
 
     Cleared unconditionally so a developer's shell exporting one for real runs of this
     tool cannot turn a unit test into a live network call. A test that wants the token
     path sets it back explicitly with monkeypatch.setenv, after this fixture runs.
+
+    The project's .env is the other place a real token lives, so lookups are pointed at a
+    file that does not exist - the real one is never read during a test, token or AWS key.
     """
     monkeypatch.delenv("DISCORD_TOKEN", raising=False)
+    monkeypatch.setattr(envfile, "ENV_FILE", tmp_path_factory.mktemp("no-env") / ".env")
 
 
 @pytest.fixture(autouse=True)

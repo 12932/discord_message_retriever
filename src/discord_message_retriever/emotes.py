@@ -31,22 +31,22 @@ either disk or CDN:
 import argparse
 import contextlib
 import functools
-import io
 import json
 import os
 import queue
 import re
 import sys
 import threading
+import time
 import unicodedata
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 import httpx
 from alive_progress import alive_bar
 from loguru import logger
 
+from discord_message_retriever import bounded
 from discord_message_retriever.logfile import iter_log
 
 EMOJI_CDN = "https://cdn.discordapp.com/emojis"
@@ -63,7 +63,6 @@ DEFAULT_STICKER_DIR = "stickers"
 # its note is worth heeding - past that Discord's CDN starts dropping connections, so
 # raising this costs files rather than saving time.
 DEFAULT_EMOTE_WORKERS = 32
-DEFAULT_EMOTE_INFLIGHT = 4 * DEFAULT_EMOTE_WORKERS
 
 # How often the submit loop tallies what has come back. The standalone tool hands over
 # every asset in a single submit() call, so without this nothing would be counted until
@@ -71,13 +70,18 @@ DEFAULT_EMOTE_INFLIGHT = 4 * DEFAULT_EMOTE_WORKERS
 # downloads completed behind it.
 DRAIN_EVERY = 32
 
-CDN_TIMEOUT = httpx.Timeout(connect=5.0, read=30.0, write=30.0, pool=30.0)
+# `read` bounds a silent connection per attempt; bounded.Deadline bounds a trickling one.
+CDN_TIMEOUT = httpx.Timeout(connect=5.0, read=20.0, write=20.0, pool=20.0)
 DOWNLOAD_CHUNK = 64 * 1024
 
 # Discord caps emoji at 256 KB and stickers at 512 KB, so this should never fire. It is
 # a sanity ceiling against a redirect landing somewhere unexpected, not a policy knob,
 # which is why there is no flag for it.
 MAX_ASSET_BYTES = 8 * 1024 * 1024
+
+# How old a staging file must be before it is assumed abandoned, as in attachments.py. An
+# emote is written in milliseconds, so an hour is far past any live writer.
+STALE_PARTIAL_AGE = 60 * 60
 
 # 404: there is no file of that type. 415: there is a file but it will not be served as
 # that type. Both are real answers about which formats exist, so both mean "try the next
@@ -313,17 +317,16 @@ def _fetch(url, max_bytes, client=None):
     is: this is the single function the test suite stubs.
     """
     session = client if client is not None else httpx.Client(timeout=CDN_TIMEOUT, follow_redirects=True)
+    deadline = bounded.Deadline()
     try:
         with session.stream("GET", url) as response:
             if response.status_code in NO_SUCH_FORMAT:
                 return None, response.status_code
             response.raise_for_status()
-            buffer = io.BytesIO()
-            for chunk in response.iter_bytes(DOWNLOAD_CHUNK):
-                buffer.write(chunk)
-                if buffer.tell() > max_bytes:
-                    raise ValueError(f"larger than {max_bytes} bytes")
-        return buffer.getvalue(), None
+            raw = bounded.read_capped(response, max_bytes, deadline, DOWNLOAD_CHUNK)
+            if raw is None:
+                raise ValueError(f"larger than {max_bytes} bytes")
+        return raw, None
     finally:
         if client is None:
             session.close()
@@ -355,6 +358,18 @@ def _write_bytes(raw, destination):
         if os.path.exists(partial):
             with contextlib.suppress(OSError):
                 os.remove(partial)
+
+
+def _discard_if_abandoned(entry, max_age=STALE_PARTIAL_AGE):
+    """Delete the staging file `entry` if it is old enough that no live writer owns it.
+
+    The finally above covers every failure but a hard kill mid-write, which leaves its
+    `.part` where nothing would ever look for it again. Age is the safe test for that: a
+    concurrent run's staging file is younger than any cutoff worth having.
+    """
+    with contextlib.suppress(OSError):
+        if entry.stat().st_mtime < time.time() - max_age:
+            os.remove(entry.path)
 
 
 def download_asset(job, outdir, settings, client=None):
@@ -412,6 +427,10 @@ class AssetDirectory:
     Read lazily and exactly once. Nothing invalidates it and nothing needs to - this run
     is the only writer, and its own writes are already covered by the pool's seen map,
     which sits in front of this.
+
+    The scan is also where abandoned staging files are cleared, since it passes every one
+    of them anyway: a second listing just to sweep would break the one-scan promise. The
+    only stat it adds is on those, never on an asset.
     """
 
     def __init__(self, path):
@@ -427,7 +446,10 @@ class AssetDirectory:
             self._by_id = {}
             with contextlib.suppress(OSError):  # an absent directory holds nothing
                 for entry in os.scandir(self.path):
-                    if entry.name.startswith(".") or entry.name.endswith(".part"):
+                    if entry.name.endswith(".part"):
+                        _discard_if_abandoned(entry)
+                        continue
+                    if entry.name.startswith("."):
                         continue
                     # rpartition, not partition: an emote genuinely named `foo_123` with
                     # id 456 is stored as `foo_123_456.png`, and only the last segment
@@ -458,7 +480,7 @@ class EmotePool:
     so an interrupt drops the tail and the next run picks it up.
     """
 
-    def __init__(self, emote_dir, sticker_dir, settings, workers=None, max_inflight=None):
+    def __init__(self, emote_dir, sticker_dir, settings, workers=None):
         self._dirs = {
             "emote": os.path.normpath(emote_dir),
             "sticker": os.path.normpath(sticker_dir),
@@ -466,7 +488,6 @@ class EmotePool:
         self._scans = {kind: AssetDirectory(path) for kind, path in self._dirs.items()}
         self._settings = settings
         self._workers = workers or DEFAULT_EMOTE_WORKERS
-        self._slots = threading.BoundedSemaphore(max_inflight or DEFAULT_EMOTE_INFLIGHT)
         self._pool = None
         self._client = None
         self._closed = False
@@ -494,7 +515,7 @@ class EmotePool:
     # -- feeding -----------------------------------------------------------------------
 
     def submit(self, jobs):
-        """Hand a message's emotes and stickers to the pool, blocking only if saturated.
+        """Hand a message's emotes and stickers to the pool. Never blocks - see DownloadPool.submit.
 
         No orphan bookkeeping on the way out, unlike DownloadPool.submit: an interrupt
         here loses nothing that cannot simply be fetched again.
@@ -538,12 +559,7 @@ class EmotePool:
             return
 
         self._ensure_pool()
-        self._slots.acquire()
-        try:
-            future = self._pool.submit(download_asset, job, self._dirs[job["kind"]], self._settings, self._client)
-        except BaseException:
-            self._slots.release()
-            raise
+        future = self._pool.submit(download_asset, job, self._dirs[job["kind"]], self._settings, self._client)
         # Registered before the callback: a job that finishes instantly invokes _on_done
         # synchronously, and it must find itself in _pending.
         with self._lock:
@@ -564,7 +580,7 @@ class EmotePool:
                 follow_redirects=True,
                 limits=httpx.Limits(max_connections=self._workers),
             )
-            self._pool = ThreadPoolExecutor(max_workers=self._workers, thread_name_prefix="emote-dl")
+            self._pool = bounded.DaemonPool(self._workers, "emote-dl")
             logger.info(
                 f"Downloading emotes into {self._dirs['emote']} and stickers into "
                 f"{self._dirs['sticker']} using {self._workers} download thread(s)"
@@ -572,7 +588,6 @@ class EmotePool:
 
     def _on_done(self, job, future):
         """Runs on a pool thread. Bookkeeping only - no logging, no bar, no file I/O."""
-        self._slots.release()
         with self._lock:
             self._pending.pop(future, None)
         if future.cancelled():
@@ -645,7 +660,7 @@ class EmotePool:
     def finish(self):
         """Wait for everything already submitted.
 
-        Only the tail, bounded by the in-flight limit, so seconds rather than hours.
+        Bounded by each download's own deadline, never open-ended; usually seconds.
         Opens its own bar only when there is something to wait for and no live bar to
         report into.
         """
@@ -685,6 +700,7 @@ class EmotePool:
         self._closed = True
         self.drain_results()
         if self._pool is not None:
+            self._pool.stop()
             self._pool.shutdown(wait=False, cancel_futures=True)
         if self._client is not None:
             with contextlib.suppress(Exception):
