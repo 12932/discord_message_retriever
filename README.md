@@ -108,7 +108,9 @@ Log written (3.5 KiB): /home/you/archive/logs/discord_log_100_general_2026-07-28
 ```
 
 That report is printed even when the run exits non-zero — a truncated or interrupted run
-still wrote a file, and that is exactly when you need to know where it went.
+still wrote a file, and that is exactly when you need to know where it went. The two
+exceptions say so themselves: a log that could not be written at all, and a rejected
+token (HTTP 401), which stops any tool at once with exit 1.
 
 # Skipping channels
 
@@ -152,6 +154,11 @@ Images are transcoded to AVIF at quality 40 / effort 8, videos are reduced to th
 frame as AVIF, and anything else (audio, archives) is saved byte-for-byte. On a sample of
 real attachments that works out at roughly **26x smaller** for the visual ones. What a
 forwarded message carries is saved too, recorded against the message that forwarded it.
+
+The picture is kept as it was meant to be seen: a photo's EXIF orientation is applied to
+the pixels before the EXIF is dropped, transparency survives as alpha whether it arrived
+as an alpha channel, a palette entry or a PNG colour key, and 16-bit greyscale is scaled
+down to 8 bits rather than clipped.
 
 Storage is content-addressed and deduplicated. A file lands at
 `attachments/blobs/ab/abcd….avif`, named by the SHA256 of the bytes that were *downloaded* —
@@ -283,8 +290,8 @@ power cut or a system crash in the seconds after a write can still lose it.
 Those staging files are cleaned up too. Writes into the store stage in one flat
 `attachments/.staging/` directory rather than beside the blob each will become, so finding
 every one left behind is a single small listing rather than a walk of the whole store.
-A Ctrl-C removes what its own killed workers were writing before it exits. A hard kill,
-power cut or closed terminal cannot, so every run starts by sweeping `.staging/` and the
+A Ctrl-C removes what its own killed workers were writing before it exits. A hard kill
+or power cut cannot, so every run starts by sweeping `.staging/` and the
 spool of any `.part` over an hour old — far past any live writer, so a concurrent run's
 work in progress is never touched. The emote and sticker directories get the same sweep.
 
@@ -332,6 +339,8 @@ lose the attachment permanently. That is a much worse outcome than one file not 
 compressed. A kept original counts as done: it does not fail the run, and a later run
 will not retry a conversion that is never going to work. This covers video frames too —
 the extracted PNG is already spooled, so a frame the encoder dislikes is kept as PNG.
+It also covers 32-bit greyscale and floating-point images: their values have no fixed
+range to scale to 8 bits from, so the only safe output is the input.
 
 An image that kills the encoder outright is handled the same way. A worker taken by the
 OOM killer, or by a decoder that segfaults, breaks the whole pool, and nothing says which
@@ -348,7 +357,8 @@ designed to avoid. Those are reported as `failed`.
 
 ffmpeg is optional and only needed for video thumbnails; without it on `PATH` videos are
 skipped with a warning rather than failing the run. EXIF is not carried into the output,
-so GPS coordinates on phone uploads are dropped.
+so GPS coordinates on phone uploads are dropped; only the orientation it asked for is
+kept, in the pixels.
 
 ## Encoding on an EC2 Spot instance
 
@@ -627,9 +637,9 @@ A guild that hides or archives a batch of channels used to make every subsequent
 slow. Those channels stay in the log forever, so they stayed in the target list forever,
 and every run paid for them again.
 
-The cost was in `plan_targets()`, which asks two questions per channel —
-`try_describe_channel` and `get_message_count` — before a single message is fetched. On an
-83-channel log that is 166 requests up front, and `get_message_count` hits
+The cost was in `plan_targets()`, which asked two questions per channel —
+`try_describe_channel` and `get_message_count` — before a single message was fetched. On
+an 83-channel log that was 166 requests up front, and `get_message_count` hits
 `/guilds/{id}/messages/search`, one of the most aggressively rate-limited endpoints
 Discord has.
 
@@ -715,8 +725,8 @@ So a thread nobody has posted in for a long time is checked on a slower cadence:
 
 Four things make this safe to trust:
 
-- **Threads only.** Ordinary channels are described and fetched on every run exactly as
-  before. Nothing about channel behaviour changes.
+- **Threads only.** Ordinary channels are fetched on every run exactly as before. Nothing
+  about channel behaviour changes.
 - **The tier costs nothing to work out.** A thread's cursor in the log is a snowflake, and
   every Discord id carries its own creation time — so *how long that thread has been
   quiet* is already sitting in the log, no request and no bookkeeping required.
@@ -765,6 +775,13 @@ Discord limits the search endpoint — the call that sizes each channel's progre
 more tightly than the rest of the API, and firing them back to back makes a large guild 429
 on nearly every one. The per-request retry waited each 429 out but did nothing to stop the
 next, so the whole run crawled from one 429 to the next.
+
+The search is asked as rarely as the bar allows. A first retrieval fetches a channel's
+first page before anything else, and a channel or thread that fits in that page costs
+that one request and nothing more: the page is its own exact count, its name came from
+the guild or thread listing, and a short page is the end of the channel. Only a channel
+that runs past one page is searched, once, to size its bar. A top-up searches only the
+channels whose listing shows something newer than the log.
 
 So each route now paces itself, adaptively. A 429 widens the gap between requests to that
 route — at least doubling it, and never below the `retry-after` Discord returned; a clean
