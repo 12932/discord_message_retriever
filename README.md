@@ -148,7 +148,8 @@ uv run discord-message-retriever 600000000000000010 json channel --download-atta
 
 Images are transcoded to AVIF at quality 40 / effort 8, videos are reduced to their first
 frame as AVIF, and anything else (audio, archives) is saved byte-for-byte. On a sample of
-real attachments that works out at roughly **26x smaller** for the visual ones.
+real attachments that works out at roughly **26x smaller** for the visual ones. What a
+forwarded message carries is saved too, recorded against the message that forwarded it.
 
 Storage is content-addressed and deduplicated. A file lands at
 `attachments/blobs/ab/abcd….avif`, named by the SHA256 of the bytes that were *downloaded* —

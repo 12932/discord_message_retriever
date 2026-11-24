@@ -94,6 +94,21 @@ def test_build_jobs_counts_spooled_digests_the_log_does_not_mention(tmp_path):
     assert skipped["not-in-log"] == 1
 
 
+def test_build_jobs_finds_a_forwarded_image(tmp_path):
+    """A forward's own attachment list is empty; the image and its URL sit in a snapshot."""
+    image = make_image_bytes()
+    outdir = write_store(tmp_path, [("a1", image, True)])
+    attachment = {"id": "a1", "filename": "p.png", "content_type": "image/png", "size": len(image), "url": signed("p.png", FUTURE)}
+    forward = {"id": "100", "channel_id": "1", "attachments": [], "message_snapshots": [{"message": {"attachments": [attachment]}}]}
+    log = tmp_path / "log.jsonl"
+    log.write_text(json.dumps(forward) + "\n")
+
+    jobs, skipped = spot.build_jobs(outdir, [str(log)])
+
+    assert jobs == [{"sha256": digest_for(image), "url": signed("p.png", FUTURE), "bytes": len(image)}]
+    assert skipped["not-in-log"] == 0
+
+
 def test_build_jobs_counts_each_image_once_across_messages_and_logs(tmp_path):
     clip, picture = make_image_bytes(size=(8, 8)), make_image_bytes(size=(9, 8))
     outdir = write_store(tmp_path, [("v1", clip, True), ("p1", picture, True)])

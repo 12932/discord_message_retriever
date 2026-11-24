@@ -212,6 +212,27 @@ def test_collect_jobs_records_the_channel_id():
     assert attachments.collect_jobs(message)[0]["channel_id"] == "50"
 
 
+def forward(attachment):
+    """A forwarded message as Discord documents it: nothing at the top level, the original in a snapshot."""
+    return {
+        "id": "900",
+        "channel_id": "50",
+        "message_reference": {"type": 1, "channel_id": "40", "message_id": "800"},
+        "attachments": [],
+        "message_snapshots": [{"message": {"content": "", "attachments": [attachment]}}],
+    }
+
+
+def test_collect_jobs_includes_forwarded_attachments():
+    attachment = {"id": "2", "url": "https://cdn/x", "filename": "a.png", "content_type": "image/png", "size": 5}
+
+    (single,) = attachments.collect_jobs(forward(attachment))
+
+    assert (single["attachment_id"], single["url"], single["kind"]) == ("2", "https://cdn/x", "image")
+    # Filed under the forwarding message, which is the one a refetch has to ask for.
+    assert (single["message_id"], single["channel_id"]) == ("900", "50")
+
+
 # --- refreshing a stale signed URL ------------------------------------------------------
 
 
@@ -255,6 +276,13 @@ def test_refresh_job_url_prefers_a_recorded_channel_id_over_the_url():
 
     attachments.refresh_job_url(single, fetch_message)
     assert seen == ["999"]
+
+
+def test_refresh_job_url_finds_a_forwarded_attachment():
+    single = {**job(attachment_id="77"), "channel_id": "50"}
+    fresh = forward({"id": "77", "url": "https://cdn/fresh"})
+
+    assert attachments.refresh_job_url(single, lambda channel_id, message_id: fresh)["url"] == "https://cdn/fresh"
 
 
 @pytest.mark.parametrize(

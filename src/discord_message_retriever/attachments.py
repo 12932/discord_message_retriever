@@ -243,15 +243,30 @@ def classify(attachment):
     return "other"
 
 
+def message_attachments(message):
+    """Every attachment `message` carries: its own, then those of anything it forwards.
+
+    A forward's own list is empty. What it forwards rides in `message_snapshots`, each
+    attachment there with a signed URL of its own.
+    """
+    yield from message.get("attachments") or []
+    for snapshot in message.get("message_snapshots") or []:
+        yield from (snapshot.get("message") or {}).get("attachments") or []
+
+
 def collect_jobs(message):
-    """Build one job dict per attachment on `message`. Returns [] when there are none."""
+    """Build one job dict per attachment on `message`. Returns [] when there are none.
+
+    A forwarded attachment is filed under the forwarding message's own ids, since that is
+    the message a later refetch has to ask for.
+    """
     jobs = []
     message_id = message.get("id")
     if not message_id:
         return jobs
     channel_id = message.get("channel_id")
 
-    for attachment in message.get("attachments") or []:
+    for attachment in message_attachments(message):
         url = attachment.get("url")
         attachment_id = attachment.get("id")
         if not url or not attachment_id:
@@ -308,7 +323,7 @@ def refresh_job_url(job, fetch_message):
     if not message:
         logger.info(f"{tag}: message {job['message_id']} could not be refetched - deleted, or the channel is no longer readable")
         return None
-    for attachment in message.get("attachments") or []:
+    for attachment in message_attachments(message):
         if str(attachment.get("id")) == job["attachment_id"]:
             fresh_url = attachment.get("url")
             if not fresh_url:

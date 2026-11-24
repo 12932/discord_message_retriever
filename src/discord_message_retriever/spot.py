@@ -121,7 +121,7 @@ def build_jobs(outdir, log_paths, now=None, fetch_message=None):
                 message = json.loads(raw)
             except ValueError:
                 continue
-            for attachment in message.get("attachments") or []:
+            for attachment in attachments.message_attachments(message):
                 digest = digest_of_attachment.get(str(attachment.get("id")))
                 if not digest or digest in jobs:
                     continue
