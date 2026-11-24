@@ -15,7 +15,7 @@ import pytest
 
 from discord_message_retriever import emotes, retriever
 
-from .conftest import message
+from .conftest import exit_code, message
 
 # Real ids from logs/, so the shapes under test are the shapes Discord actually sends.
 STATIC_ID = "957722431030722620"  # <:flushedbread:...>
@@ -887,11 +887,7 @@ def all_payloads():
 
 def run_cli(monkeypatch, argv):
     monkeypatch.setattr(sys, "argv", argv)
-    try:
-        emotes.main()
-    except SystemExit as exc:
-        return exc.code or 0
-    return 0
+    return exit_code(emotes.main)
 
 
 def test_scan_log_collapses_repeats(tmp_path):
@@ -1036,15 +1032,10 @@ def retriever_api(mock_api, monkeypatch):
 
 def run_retriever(monkeypatch, argv):
     monkeypatch.setattr(sys, "argv", argv)
-    try:
-        retriever.main()
-    except SystemExit as exc:
-        return exc.code or 0
-    return 0
+    return exit_code(retriever.main)
 
 
 def test_retriever_downloads_emotes_during_the_walk(retriever_api, stub_fetch, tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
     retriever_api([message(500, content=f"<:flushedbread:{STATIC_ID}>")])
     calls = stub_fetch({emote_url(STATIC_ID, "png"): PNG})
 
@@ -1064,7 +1055,6 @@ def test_retriever_downloads_emotes_with_no_flag_at_all(retriever_api, stub_fetc
     An archive whose messages are `<:name:id>` markup with no images is not an archive,
     and the cost of avoiding that is a few KB per distinct emote, once, ever.
     """
-    monkeypatch.chdir(tmp_path)
     retriever_api([message(500, content=f"<:flushedbread:{STATIC_ID}>")])
     calls = stub_fetch({emote_url(STATIC_ID, "png"): PNG})
 
@@ -1076,7 +1066,6 @@ def test_retriever_downloads_emotes_with_no_flag_at_all(retriever_api, stub_fetc
 
 
 def test_retriever_opting_out_collects_nothing(retriever_api, stub_fetch, tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
     retriever_api([message(500, content=f"<:flushedbread:{STATIC_ID}>")])
     calls = stub_fetch({emote_url(STATIC_ID, "png"): PNG})
 
@@ -1092,7 +1081,6 @@ def test_a_run_with_no_emotes_in_it_leaves_no_directories(retriever_api, stub_fe
     No emote in any message means no client, no threads and no `emotes/` sitting empty in
     the working directory of someone who never wanted it.
     """
-    monkeypatch.chdir(tmp_path)
     retriever_api([message(500, content="plain text, no emotes here")])
     calls = stub_fetch({})
 
@@ -1110,7 +1098,6 @@ def test_retriever_skips_an_emote_an_earlier_run_already_stored(retriever_api, s
     Matched on the id alone, so the stored file's name being nothing like the emote's
     current one - it was renamed upstream - still counts as having it.
     """
-    monkeypatch.chdir(tmp_path)
     (tmp_path / "emotes").mkdir()
     (tmp_path / "emotes" / f"someoldname_{STATIC_ID}.png").write_bytes(PNG)
     retriever_api([message(500, content=f"<:flushedbread:{STATIC_ID}>")])

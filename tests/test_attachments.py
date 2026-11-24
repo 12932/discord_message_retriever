@@ -30,11 +30,14 @@ from PIL import Image
 
 from discord_message_retriever import attachments, bounded, retriever
 
-from .conftest import blob_for, digest_for, make_image_bytes, paging_handler, read_log_text, refs_in, spool_for
+from .conftest import blob_for, digest_for, exit_code, make_image_bytes, paging_handler, read_log_text, refs_in, spool_for
 
 # Any large photo will do. BENCHMARK_IMAGE points it somewhere else; the repo-root default
 # is only a convenience, is gitignored, and the benchmark skips when it is not there.
-BENCHMARK_IMAGE = os.environ.get("BENCHMARK_IMAGE") or os.path.join(os.path.dirname(os.path.dirname(__file__)), "IMG_2668.jpg")
+# Made absolute here, at import: every test then runs in a directory of its own.
+BENCHMARK_IMAGE = os.path.abspath(
+    os.environ.get("BENCHMARK_IMAGE") or os.path.join(os.path.dirname(os.path.dirname(__file__)), "IMG_2668.jpg")
+)
 
 
 def make_animated_gif_bytes(frames=3, size=(32, 32)):
@@ -1481,7 +1484,6 @@ def test_retriever_interrupt_saves_attachment_jobs(monkeypatch, tmp_path):
         lambda token: httpx.Client(transport=httpx.MockTransport(handler), timeout=5),
     )
     monkeypatch.setenv("DISCORD_TOKEN", "test")
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", "100", "json", "channel", "--download-attachments"])
 
     try:
@@ -1529,11 +1531,7 @@ def test_compress_workers_ignore_sigint():
 
 def run_main(monkeypatch, argv):
     monkeypatch.setattr(sys, "argv", argv)
-    try:
-        retriever.main()
-    except SystemExit as exc:
-        return exc.code
-    return 0
+    return exit_code(retriever.main)
 
 
 def test_retriever_end_to_end_writes_log_and_attachments(tmp_path, monkeypatch, mock_api, stub_download, threaded_pool):
@@ -1562,7 +1560,6 @@ def test_retriever_end_to_end_writes_log_and_attachments(tmp_path, monkeypatch, 
     client = mock_api(paging_handler(live))
     monkeypatch.setattr(retriever, "build_client", lambda token: client)
     monkeypatch.setenv("DISCORD_TOKEN", "x")
-    monkeypatch.chdir(tmp_path)
 
     stub_download({with_attachment["attachments"][0]["url"]: make_image_bytes()})
     # Videos go through ffmpeg, which the mock transport never sees; skipping them keeps
@@ -1622,7 +1619,6 @@ def test_downloads_start_while_messages_are_still_arriving(tmp_path, monkeypatch
     client = mock_api(handler)
     monkeypatch.setattr(retriever, "build_client", lambda token: client)
     monkeypatch.setenv("DISCORD_TOKEN", "x")
-    monkeypatch.chdir(tmp_path)
 
     def download_and_signal(url, max_bytes):
         first_download.set()
@@ -1658,7 +1654,6 @@ def test_defer_compression_leaves_the_spool_for_later(tmp_path, monkeypatch, moc
     client = mock_api(paging_handler([with_attachment]))
     monkeypatch.setattr(retriever, "build_client", lambda token: client)
     monkeypatch.setenv("DISCORD_TOKEN", "x")
-    monkeypatch.chdir(tmp_path)
     stub_download({with_attachment["attachments"][0]["url"]: make_image_bytes()})
 
     code = run_main(
@@ -1702,7 +1697,6 @@ def test_a_second_run_resumes_into_the_same_flat_directory(tmp_path, monkeypatch
     client = mock_api(paging_handler([with_attachment]))
     monkeypatch.setattr(retriever, "build_client", lambda token: client)
     monkeypatch.setenv("DISCORD_TOKEN", "x")
-    monkeypatch.chdir(tmp_path)
     calls = stub_download({with_attachment["attachments"][0]["url"]: make_image_bytes()})
 
     argv = ["prog", "100", "json", "channel", "--download-attachments", "--attachment-effort", "0"]
@@ -1734,7 +1728,6 @@ def test_retriever_without_the_flag_collects_nothing(tmp_path, monkeypatch, mock
     client = mock_api(paging_handler([with_attachment]))
     monkeypatch.setattr(retriever, "build_client", lambda token: client)
     monkeypatch.setenv("DISCORD_TOKEN", "x")
-    monkeypatch.chdir(tmp_path)
 
     assert run_main(monkeypatch, ["prog", "100", "json", "channel"]) == 0
     assert not (tmp_path / attachments.DEFAULT_ATTACHMENT_DIR).exists()
@@ -1758,7 +1751,6 @@ def test_failed_attachment_makes_the_run_exit_nonzero(tmp_path, monkeypatch, moc
     client = mock_api(paging_handler([with_attachment]))
     monkeypatch.setattr(retriever, "build_client", lambda token: client)
     monkeypatch.setenv("DISCORD_TOKEN", "x")
-    monkeypatch.chdir(tmp_path)
     stub_download({with_attachment["attachments"][0]["url"]: RuntimeError("HTTP 403")})
 
     assert run_main(monkeypatch, ["prog", "100", "json", "channel", "--download-attachments"]) == 1
@@ -1770,7 +1762,6 @@ def test_failed_attachment_makes_the_run_exit_nonzero(tmp_path, monkeypatch, moc
 )
 def test_out_of_range_encoder_settings_are_rejected(tmp_path, monkeypatch, bad_flag):
     monkeypatch.setenv("DISCORD_TOKEN", "x")
-    monkeypatch.chdir(tmp_path)
     assert run_main(monkeypatch, ["prog", "100", "json", "channel", *bad_flag]) == 1
 
 
@@ -1953,7 +1944,6 @@ def test_a_duplicate_does_not_fail_the_run(tmp_path, monkeypatch, mock_api, stub
     client = mock_api(paging_handler([first, second]))
     monkeypatch.setattr(retriever, "build_client", lambda token: client)
     monkeypatch.setenv("DISCORD_TOKEN", "x")
-    monkeypatch.chdir(tmp_path)
     stub_download({m["attachments"][0]["url"]: payload for m in (first, second)})
 
     code = run_main(
