@@ -679,6 +679,12 @@ def _normalise(image):
     with contextlib.suppress(AttributeError, EOFError, ValueError):
         image.seek(0)
 
+    if image.mode.startswith("I;16"):
+        # convert() clips rather than scales, which turns a 16-bit grey solid white.
+        return image.convert("I").point(lambda value: value / 257).convert("L")
+    if image.mode in ("I", "F"):
+        # 32-bit pixels have no fixed range to scale from, so the original is kept instead.
+        raise ValueError(f"cannot scale {image.mode} pixels to 8 bits")
     if image.mode in ("RGB", "RGBA", "L"):
         return image
     if image.mode in ("P", "PA", "LA"):

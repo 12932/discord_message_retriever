@@ -577,6 +577,36 @@ def test_palette_image_with_transparency_keeps_alpha(tmp_path, settings, stub_do
         assert "A" in out.mode
 
 
+def test_sixteen_bit_grey_is_scaled_not_clipped(tmp_path, settings, stub_download):
+    buffer = io.BytesIO()
+    # Dark in 16 bits, but far above 255: clipping instead of scaling turns it white.
+    Image.new("I;16", (16, 16), 0x2020).save(buffer, format="PNG")
+
+    single = job(filename="depth.png")
+    stub_download({single["url"]: buffer.getvalue()})
+    status, _ = fetch_and_settle(single, tmp_path / "att", settings)
+    assert status == attachments.STATUS_OK
+
+    with Image.open(blob_for(buffer.getvalue(), tmp_path / "att")) as out:
+        assert out.convert("L").getpixel((8, 8)) == pytest.approx(0x20, abs=4)
+
+
+@pytest.mark.parametrize("mode", ["I", "F"])
+def test_a_32_bit_image_is_kept_rather_than_clipped(mode, tmp_path, stub_download):
+    """Its values have no fixed range to scale from, so the only safe output is the input."""
+    buffer = io.BytesIO()
+    Image.new(mode, (16, 16), 1000).save(buffer, format="TIFF")
+    payload = buffer.getvalue()
+
+    single = job(filename="scan.tiff")
+    stub_download({single["url"]: payload})
+    no_ffmpeg = attachments.AttachmentSettings(speed=10, have_ffmpeg=False)
+    status, _ = fetch_and_settle(single, tmp_path / "att", no_ffmpeg)
+
+    assert status == attachments.STATUS_ORIGINAL
+    assert blob_for(payload, tmp_path / "att", attachments.sniff_extension(payload)).read_bytes() == payload
+
+
 def test_animated_gif_becomes_a_single_frame(tmp_path, settings, stub_download):
     payload = make_animated_gif_bytes()
     single = job(filename="spin.gif")
