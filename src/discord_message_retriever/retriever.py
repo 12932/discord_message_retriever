@@ -1,5 +1,6 @@
 import argparse
 import atexit
+import calendar
 import contextlib
 import datetime
 import itertools
@@ -14,8 +15,6 @@ import urllib.parse
 from collections import Counter
 from typing import NamedTuple
 
-import arrow
-import emoji
 import httpx
 from alive_progress import alive_bar
 from curl_cffi import CurlError
@@ -270,19 +269,8 @@ def backoff_delay(attempt):
 
 
 def sanitise_string(text):
-    return strip_emoji_from_string(text).translate({ord(c): None for c in ILLEGAL_CHARS})
-
-
-def strip_emoji_from_string(text):
-    """Remove emoji from `text`, leaving every other script intact.
-
-    This defers to Unicode's emoji data instead of hand-rolled codepoint ranges. The
-    previous character class spanned U+24C2-U+1F251, which covers all of CJK Unified
-    Ideographs, so any Chinese, Japanese or Korean name was silently deleted. It also
-    handles whole sequences - ZWJ families, skin tone modifiers, flags, keycaps - rather
-    than leaving orphaned joiners and variation selectors behind in the filename.
-    """
-    return emoji.replace_emoji(text, replace="")
+    """`text` without the characters a filename cannot hold."""
+    return text.translate({ord(c): None for c in ILLEGAL_CHARS})
 
 
 def timestamp_from_snowflake(message_id):
@@ -393,11 +381,6 @@ def message_channel_ids(channels):
     if skipped:
         logger.info(f"Skipping {skipped} channel(s) that cannot hold messages directly")
     return ids
-
-
-def get_channels(guild_id):
-    """Ids of the guild's directly readable channels. Raises like get_guild_channels."""
-    return message_channel_ids(get_guild_channels(guild_id))
 
 
 class ThreadSummary(NamedTuple):
@@ -725,10 +708,6 @@ def log_filename(prefix, channel_or_guild_id, logname, extension, directory=DEFA
     return os.path.join(directory, name) if directory else name
 
 
-def worker_filename(channel_or_guild_id, logname, extension, directory=DEFAULT_LOG_DIR):
-    return log_filename("discord_log", channel_or_guild_id, logname, extension, directory)
-
-
 def jsonl_extension(no_zstd=False):
     """The extension a new JSONL log is written under: zstd-compressed unless asked otherwise."""
     return "jsonl" if no_zstd else "jsonl.zst"
@@ -867,10 +846,9 @@ def snowflake_from_time(when):
 # on length rather than magnitude is what keeps `--after 20230101` reading as a date.
 MIN_SNOWFLAKE_DIGITS = 17
 
-# arrow.dehumanize wants the article form for a quantity of one: "a day ago" parses and
-# "1 day ago" raises ValueError. Every unit takes "a" except "hour".
-RELATIVE_UNITS = ("second", "minute", "hour", "day", "week", "month", "year")
-_SINGULAR_RELATIVE = re.compile(rf"^\s*1\s+({'|'.join(RELATIVE_UNITS)})s?\b", re.IGNORECASE)
+# The one relative form accepted, matched whole: a count and a unit. Anything looser
+# guesses, and a guess here silently fetches the wrong range.
+_RELATIVE = re.compile(r"(\d+|an?)\s+(second|minute|hour|day|week|month|year)s?\s+ago", re.IGNORECASE)
 
 # Units coarse enough that a day boundary is the friendlier reading. "2 months ago" means
 # a rough starting point, and flooring it keeps a re-run's cursor stable; "3 hours ago"
@@ -878,14 +856,10 @@ _SINGULAR_RELATIVE = re.compile(rf"^\s*1\s+({'|'.join(RELATIVE_UNITS)})s?\b", re
 COARSE_UNITS = ("day", "week", "month", "year")
 
 
-def normalise_relative(text):
-    """Rewrite "1 day ago" into the "a day ago" form arrow.dehumanize accepts."""
-
-    def article(match):
-        unit = match.group(1).lower()
-        return f"{'an' if unit == 'hour' else 'a'} {unit}"
-
-    return _SINGULAR_RELATIVE.sub(article, text.strip())
+def months_before(when, months):
+    """`when` moved back by whole calendar months, clamped to the month's last day."""
+    year, month = divmod(when.year * 12 + when.month - 1 - months, 12)
+    return when.replace(year=year, month=month + 1, day=min(when.day, calendar.monthrange(year, month + 1)[1]))
 
 
 def parse_after(text):
@@ -904,21 +878,29 @@ def parse_after(text):
     if text.isdigit() and len(text) >= MIN_SNOWFLAKE_DIGITS:
         return int(text)
 
-    with contextlib.suppress(arrow.parser.ParserError, ValueError):
-        return int(snowflake_from_time(arrow.get(text)))
+    # ISO dates and datetimes, plus a bare year or year-month; without an offset, UTC.
+    for candidate in (text, f"{text}-01", f"{text}-01-01"):
+        with contextlib.suppress(ValueError):
+            when = datetime.datetime.fromisoformat(candidate)
+            return int(snowflake_from_time(when if when.tzinfo else when.replace(tzinfo=datetime.UTC)))
 
-    normalised = normalise_relative(text)
-    try:
-        moment = arrow.utcnow().dehumanize(normalised)
-    except ValueError as exc:
+    match = _RELATIVE.fullmatch(text)
+    if not match:
         raise ValueError(
             f"Could not read {text!r} as a time or a message id. Give a Discord message "
             f"id (1380972639073472543), a date (2023-01-01), or a relative time "
             f'("2 months ago", "1 day ago", "3 hours ago").'
-        ) from exc
+        )
 
-    if any(unit in normalised.lower() for unit in COARSE_UNITS):
-        moment = moment.floor("day")
+    count = 1 if match[1].lower() in ("a", "an") else int(match[1])
+    unit = match[2].lower()
+    now = datetime.datetime.now(datetime.UTC)
+    if unit in ("month", "year"):
+        moment = months_before(now, count * (12 if unit == "year" else 1))
+    else:
+        moment = now - datetime.timedelta(**{f"{unit}s": count})
+    if unit in COARSE_UNITS:
+        moment = moment.replace(hour=0, minute=0, second=0, microsecond=0)
     return int(snowflake_from_time(moment))
 
 
@@ -1276,7 +1258,6 @@ def main():
     HTTPX_CLIENT = build_client(get_auth_token())
 
     is_json_format = args.format == "json"
-    id_type = args.id_type
 
     after_id = None
     if args.after:
@@ -1293,7 +1274,7 @@ def main():
     # to be a full archive when threads may be missing from it.
     thread_failures = []
 
-    if id_type == "guild":
+    if args.id_type == "guild":
         guild_name = get_guild_name(channel_or_guild_id)
         try:
             guild_channels = get_guild_channels(channel_or_guild_id)
@@ -1322,7 +1303,7 @@ def main():
             logger.info(f"Found {len(threads)} thread(s) to archive")
         channel_ids += [t.id for t in threads]
         descriptions = describe_listed(channel_or_guild_id, guild_channels, threads)
-    elif id_type in ["channel", "dm"]:
+    else:  # "channel" and "dm" are the same request; the channel object says which it is
         channel = get_channel(channel_or_guild_id)
         guild_name, is_dm, channel_guild_id, _ = describe_channel_object(channel)
         channel_type = (channel or {}).get("type")
@@ -1340,11 +1321,8 @@ def main():
                 logger.info(f"Found {len(threads)} thread(s) to archive")
             channel_ids += [t.id for t in threads]
         descriptions = describe_listed(channel_guild_id, [channel] if channel else [], threads)
-    else:
-        logger.error("Invalid channel type (must be guild, channel, or dm)")
-        sys.exit(1)
 
-    filename = worker_filename(channel_or_guild_id, guild_name, file_extension, args.output_dir)
+    filename = log_filename("discord_log", channel_or_guild_id, guild_name, file_extension, args.output_dir)
     # Every artefact the run produced, reported by absolute path at the end. A guild in
     # text format yields two: the per-channel file and the merged, sorted one.
     written_paths = []

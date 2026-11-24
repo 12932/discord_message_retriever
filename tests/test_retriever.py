@@ -3,7 +3,6 @@ import json
 import os
 import threading
 
-import arrow
 import httpx
 import pytest
 
@@ -234,7 +233,7 @@ def test_writer_failure_is_recorded_and_does_not_hang(tmp_path):
 
 
 def test_long_guild_name_is_truncated_to_a_usable_filename(tmp_path):
-    path = retriever.worker_filename("600000000000000005", "A" * 400, "jsonl")
+    path = retriever.log_filename("discord_log", "600000000000000005", "A" * 400, "jsonl")
     # The 255-byte cap is per path component, so it is the name that has to fit.
     assert len(os.path.basename(path).encode()) <= retriever.MAX_FILENAME_BYTES
     target = tmp_path / path
@@ -243,25 +242,25 @@ def test_long_guild_name_is_truncated_to_a_usable_filename(tmp_path):
 
 
 def test_truncation_does_not_split_multibyte_characters():
-    path = retriever.worker_filename("600000000000000005", "日本語" * 200, "jsonl")
+    path = retriever.log_filename("discord_log", "600000000000000005", "日本語" * 200, "jsonl")
     name = os.path.basename(path)
     assert len(name.encode()) <= retriever.MAX_FILENAME_BYTES
     name.encode("utf-8").decode("utf-8")  # would raise if a character were cut in half
 
 
 def test_filename_keeps_id_and_extension():
-    path = retriever.worker_filename("123", "general", "jsonl")
+    path = retriever.log_filename("discord_log", "123", "general", "jsonl")
     assert os.path.basename(path).startswith("discord_log_123_")
     assert path.endswith(".jsonl")
 
 
 def test_logs_default_into_the_log_directory():
-    assert retriever.worker_filename("123", "general", "jsonl").startswith(f"{retriever.DEFAULT_LOG_DIR}{os.sep}")
+    assert retriever.log_filename("discord_log", "123", "general", "jsonl").startswith(f"{retriever.DEFAULT_LOG_DIR}{os.sep}")
 
 
 def test_an_empty_directory_means_the_working_directory():
     """The escape hatch behind --output-dir '', so output can still land in cwd."""
-    assert os.sep not in retriever.worker_filename("123", "general", "jsonl", "")
+    assert os.sep not in retriever.log_filename("discord_log", "123", "general", "jsonl", "")
 
 
 # --- channel metadata and counts -----------------------------------------------------
@@ -327,7 +326,7 @@ def test_unnamed_group_dm_is_labelled_by_its_members(mock_api):
     assert (is_dm, guild_id) == (1, None)
     assert "alice" in name and "bob" in name
     # The end of the path that used to crash: the name must survive filename building.
-    assert retriever.worker_filename("100", name, "jsonl")
+    assert retriever.log_filename("discord_log", "100", name, "jsonl")
 
 
 def test_named_group_dm_keeps_its_name_and_counts_as_a_dm(mock_api):
@@ -402,14 +401,14 @@ def test_message_count_separates_unavailable_from_genuinely_zero(mock_api):
 
 
 def test_snowflake_round_trip():
-    when = arrow.get("2024-06-01T12:00:00+00:00")
+    when = datetime.datetime(2024, 6, 1, 12, tzinfo=datetime.UTC)
     snowflake = int(retriever.snowflake_from_time(when))
-    assert retriever.timestamp_from_snowflake(snowflake) == when.datetime
+    assert retriever.timestamp_from_snowflake(snowflake) == when
 
 
 def test_pre_discord_epoch_dates_do_not_go_negative():
-    assert int(retriever.snowflake_from_time(arrow.get("2010-01-01"))) == 0
-    assert int(retriever.snowflake_from_time(arrow.get("2014-12-31"))) == 0
+    assert int(retriever.snowflake_from_time(datetime.datetime(2010, 1, 1, tzinfo=datetime.UTC))) == 0
+    assert int(retriever.snowflake_from_time(datetime.datetime(2014, 12, 31, tzinfo=datetime.UTC))) == 0
 
 
 def test_timestamp_from_snowflake_is_utc():
@@ -489,14 +488,14 @@ def test_only_message_bearing_channels_are_returned(mock_api):
         {"id": "15", "type": 16},  # media
     ]
     mock_api(lambda request: httpx.Response(200, json=channels))
-    assert retriever.get_channels("1") == ["10", "12", "14"]
+    assert retriever.message_channel_ids(retriever.get_guild_channels("1")) == ["10", "12", "14"]
 
 
 def test_a_failed_channel_listing_raises_instead_of_reading_as_empty(mock_api):
     """[] from a failed listing is how a guild run exits 0 having fetched nothing."""
     mock_api(lambda request: httpx.Response(500))
     with pytest.raises(retriever.DiscordApiError):
-        retriever.get_channels("1")
+        retriever.get_guild_channels("1")
 
 
 # --- thread listings ------------------------------------------------------------------
@@ -736,8 +735,27 @@ def test_a_message_id_is_not_rounded_through_a_datetime():
     ["1 day ago", "1 hour ago", "1 minute ago", "1 month ago", "1 year ago", "1 week ago"],
 )
 def test_after_accepts_a_quantity_of_one(text):
-    """arrow.dehumanize wants "a day ago" and raises on "1 day ago"; users type both."""
     assert retriever.parse_after(text) > 0
+
+
+@pytest.mark.parametrize("text", ["1,000 days ago", "10.5 hours ago", "2 days", "in 2 days", "a while ago"])
+def test_a_relative_time_that_is_not_exactly_a_count_and_a_unit_is_refused(text):
+    """A looser reading guesses: "1,000 days ago" used to mean today, and "10.5 hours
+    ago" five hours, each fetching far less than was asked for without saying so."""
+    with pytest.raises(ValueError):
+        retriever.parse_after(text)
+
+
+def test_months_are_calendar_months_clamped_to_the_last_day():
+    march_31 = datetime.datetime(2024, 3, 31, 9, tzinfo=datetime.UTC)
+    assert retriever.months_before(march_31, 1) == march_31.replace(month=2, day=29)
+    assert retriever.months_before(march_31, 14) == march_31.replace(year=2023, month=1)
+
+
+@pytest.mark.parametrize(("text", "expected"), [("2023", (2023, 1, 1)), ("2023-06", (2023, 6, 1)), ("2023-06-15T12:00", (2023, 6, 15))])
+def test_after_accepts_a_bare_year_or_month(text, expected):
+    parsed = retriever.timestamp_from_snowflake(retriever.parse_after(text))
+    assert (parsed.year, parsed.month, parsed.day) == expected
 
 
 @pytest.mark.parametrize("text", ["2 months ago", "3 hours ago", "30 minutes ago", "2 days ago"])
