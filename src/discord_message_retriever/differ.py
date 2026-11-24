@@ -11,6 +11,7 @@ folded into the missing count.
 
 import argparse
 import datetime
+import functools
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -19,11 +20,7 @@ from alive_progress import alive_bar
 from loguru import logger
 
 from discord_message_retriever import retriever
-from discord_message_retriever.logfile import (  # noqa: F401  (re-exported for callers)
-    detect_compression,
-    group_by_channel,
-    load_log,
-)
+from discord_message_retriever.logfile import iter_log
 from discord_message_retriever.retriever import (
     DiscordAccessError,
     DiscordApiError,
@@ -53,57 +50,85 @@ class ChannelReport:
         return len(self.missing)
 
 
-def fetch_range(channel_id, first_id, last_id, bar=None):
-    """Re-read messages in [first_id, last_id] from Discord.
+@functools.cache
+def _author(username, author_id):
+    """One shared dict per author: a log has few of them, each on thousands of messages."""
+    return {"username": username, "id": author_id}
 
-    Returns (live_by_id, covered_to, note). `covered_to` is the highest id this call can
-    actually vouch for - anything above it was never read and must not be called missing.
+
+def slim(message):
+    """Just the fields of `message` that the diff and its report read, in the same shape.
+
+    The log is held in this form, not as parsed JSON: a whole message costs about four
+    times its size on disk once it is a dict, and almost none of it is ever looked at.
     """
-    live = {}
-    covered_to = first_id - 1
+    author = message.get("author") or {}
+    return {
+        "id": message["id"],
+        "content": message.get("content", ""),
+        "author": _author(author.get("username", "Unknown"), author.get("id", "Unknown")),
+        # A tuple, so that the usual case of no attachments costs nothing per message.
+        "attachments": tuple({"url": attachment.get("url", "")} for attachment in message.get("attachments", [])),
+    }
 
-    try:
-        for page in iter_message_pages(channel_id, first_id - 1, until_id=last_id):
-            for message in page:
-                live[int(message["id"])] = message
-            covered_to = int(page[-1]["id"])
-            if bar:
-                bar(len(page))
-    except DiscordAccessError as exc:
-        return live, covered_to, f"no access ({exc}) - deleted channel or changed permissions"
-    except DiscordApiError as exc:
-        return live, covered_to, f"stopped early ({exc})"
 
-    # The walk finished cleanly, so the whole requested window is accounted for - even if
-    # the channel ran out of messages before reaching last_id.
-    return live, last_id, ""
+def load_logged(path):
+    """(messages read, channel id -> {message id (int) -> slim message}), newest-wins on duplicates."""
+    count = 0
+    channels = {}
+    for message in iter_log(path):
+        count += 1
+        channels.setdefault(message["channel_id"], {})[int(message["id"])] = slim(message)
+    if not count:
+        logger.error(f"No usable messages found in {path}")
+        sys.exit(1)
+    return count, channels
 
 
 def diff_channel(channel_id, logged, bar=None):
-    """Compare one channel's logged messages against Discord as it is now."""
+    """Compare one channel's logged messages against Discord as it is now.
+
+    Each live page is compared as it arrives and then dropped: all that is kept of the
+    live range is which logged ids it still holds, and the messages whose content changed.
+    """
     name, _ = get_channel_name(channel_id)
     report = ChannelReport(channel_id=channel_id, name=name, logged_count=len(logged))
 
     first_id, last_id = min(logged), max(logged)
-    live, covered_to, note = fetch_range(channel_id, first_id, last_id, bar)
+    live = {}  # logged id still on Discord -> its slim message if the content changed, else None
+    # The highest id this walk can actually vouch for - anything above it was never read
+    # and must not be called missing.
+    covered_to = first_id - 1
+    try:
+        for page in iter_message_pages(channel_id, first_id - 1, until_id=last_id):
+            for message in page:
+                message_id = int(message["id"])
+                if message_id in logged:
+                    changed = logged[message_id]["content"] != message.get("content", "")
+                    live[message_id] = slim(message) if changed else None
+            covered_to = int(page[-1]["id"])
+            if bar:
+                bar(len(page))
+        # The walk finished cleanly, so the whole requested window is accounted for - even
+        # if the channel ran out of messages before reaching last_id.
+        covered_to = last_id
+    except DiscordAccessError as exc:
+        report.note = f"no access ({exc}) - deleted channel or changed permissions"
+    except DiscordApiError as exc:
+        report.note = f"stopped early ({exc})"
+    report.verified = not report.note
 
-    if note:
-        report.verified = False
-        report.note = note
-
+    unchecked = 0
     for message_id in sorted(logged):
         if message_id > covered_to:
-            continue  # never checked, so nothing can be concluded about it
-        if message_id in live:
-            report.present_count += 1
-            old = logged[message_id].get("content", "")
-            new = live[message_id].get("content", "")
-            if old != new:
-                report.edited.append((logged[message_id], live[message_id]))
-        else:
+            unchecked += 1  # never checked, so nothing can be concluded about it
+        elif message_id not in live:
             report.missing.append(logged[message_id])
+        else:
+            report.present_count += 1
+            if live[message_id]:
+                report.edited.append((logged[message_id], live[message_id]))
 
-    unchecked = sum(1 for message_id in logged if message_id > covered_to)
     if unchecked:
         report.note = f"{report.note} - {unchecked} message(s) never checked".lstrip(" -")
 
@@ -209,16 +234,15 @@ def main():
 
     retriever.HTTPX_CLIENT = build_client(get_auth_token())
 
-    messages = load_log(args.logfile)
-    channels = group_by_channel(messages)
-    logger.info(f"Loaded {len(messages):,} messages across {len(channels)} channel(s)")
+    logged_total, channels = load_logged(args.logfile)
+    logger.info(f"Loaded {logged_total:,} messages across {len(channels)} channel(s)")
 
     reports = []
-    with alive_bar(total=len(messages)) as bar:
+    with alive_bar(total=logged_total) as bar:
         for channel_id, logged in channels.items():
             reports.append(diff_channel(channel_id, logged, bar))
 
-    lines = build_report(reports, args.logfile, len(messages))
+    lines = build_report(reports, args.logfile, logged_total)
     print("\n".join(lines))
 
     if args.output:
