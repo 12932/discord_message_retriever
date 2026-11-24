@@ -247,18 +247,17 @@ def test_every_mint_differs(tmp_path):
     assert client.new_installation_id() != client.new_installation_id()
 
 
-def test_a_corrupt_identity_is_treated_as_absent(tmp_path):
+@pytest.mark.parametrize(
+    "contents",
+    [b"{not json at all", b"\xff", b'{"version": 1, "installation_id": 5, "build_number": 123456, "checked_at": "2026-11-01"}'],
+)
+def test_a_damaged_identity_costs_a_fresh_one_not_a_failed_start(tmp_path, contents):
     """Same rule as backoff.py: this file is an optimisation, never a source of truth."""
-    (tmp_path / client.IDENTITY_FILENAME).write_text("{not json at all")
+    (tmp_path / client.IDENTITY_FILENAME).write_bytes(contents)
     identity = client.Identity.load(str(tmp_path))
     assert INSTALLATION_ID_SHAPE.fullmatch(identity.installation_id)
-
-
-def test_a_state_file_from_another_version_is_ignored(tmp_path):
-    (tmp_path / client.IDENTITY_FILENAME).write_text(json.dumps({"version": 99, "installation_id": "nope"}))
-    identity = client.Identity.load(str(tmp_path))
-    assert identity.installation_id != "nope"
-    assert INSTALLATION_ID_SHAPE.fullmatch(identity.installation_id)
+    assert identity.checked_at == 0.0
+    identity.resolve_build_number(FakeSession({}))  # a wrong-typed checked_at used to end the run here
 
 
 class FakeCookieSession:
@@ -282,14 +281,13 @@ def test_cf_clearance_is_dropped_on_the_way_out_and_back(tmp_path):
     assert "cf_clearance" not in written["cookies"]
 
     # And a file that somehow already holds one does not hand it back.
-    (tmp_path / client.COOKIE_FILENAME).write_text(
-        json.dumps({"version": client.STATE_VERSION, "cookies": {"cf_clearance": "x", "locale": "en-US"}})
-    )
+    (tmp_path / client.COOKIE_FILENAME).write_text(json.dumps({"version": 1, "cookies": {"cf_clearance": "x", "locale": "en-US"}}))
     assert client.load_cookies(str(tmp_path)) == {"locale": "en-US"}
 
 
-def test_a_corrupt_cookie_jar_reads_as_empty(tmp_path):
-    (tmp_path / client.COOKIE_FILENAME).write_text("garbage")
+@pytest.mark.parametrize("contents", [b"garbage", b"\xff", b'{"version": 1, "cookies": ["a list"]}'])
+def test_a_damaged_cookie_jar_reads_as_empty(tmp_path, contents):
+    (tmp_path / client.COOKIE_FILENAME).write_bytes(contents)
     assert client.load_cookies(str(tmp_path)) == {}
 
 

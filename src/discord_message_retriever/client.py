@@ -47,6 +47,7 @@ import time
 
 from loguru import logger
 
+from discord_message_retriever import statefile
 from discord_message_retriever.backoff import DEFAULT_DATA_DIR
 
 # --- what we claim to be ------------------------------------------------------------------
@@ -89,7 +90,6 @@ BUILD_NUMBER_MAX_AGE = 24 * 60 * 60
 
 IDENTITY_FILENAME = "identity.json"
 COOKIE_FILENAME = "cookies.json"
-STATE_VERSION = 1
 
 # Never written to disk, however we come by it. See the module docstring.
 UNPERSISTED_COOKIES = frozenset({"cf_clearance"})
@@ -112,41 +112,6 @@ def new_installation_id():
     snowflake = (int(time.time() * 1000) - DISCORD_EPOCH) << 22
     suffix = base64.urlsafe_b64encode(os.urandom(20)).decode().rstrip("=")
     return f"{snowflake}.{suffix}"
-
-
-def _write_json_atomic(path, payload):
-    """Stage beside `path` and rename over it. Returns True on success.
-
-    The same reasoning as `backoff.AccessBackoff.save`: a half-written state file would be
-    discarded on the next load anyway, but losing the whole record to a crash mid-write is a
-    worse trade than one extra rename. Failure to save is never fatal - everything this
-    module persists is an optimisation that a fresh run can rebuild.
-    """
-    try:
-        parent = os.path.dirname(path)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        partial = f"{path}.{os.getpid()}.part"
-        with open(partial, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, indent=2)
-        os.replace(partial, path)
-        return True
-    except OSError as exc:
-        logger.warning(f"Could not save {path}: {exc}")
-        return False
-
-
-def _read_json(path):
-    """Read `path`, treating anything unreadable as absent. Never raises."""
-    try:
-        with open(path, encoding="utf-8") as handle:
-            data = json.load(handle)
-    except FileNotFoundError:
-        return None
-    except (OSError, json.JSONDecodeError) as exc:
-        logger.warning(f"Ignoring unreadable {path} ({exc}); starting from a fresh identity")
-        return None
-    return data if isinstance(data, dict) else None
 
 
 # --- timezone -----------------------------------------------------------------------------
@@ -350,27 +315,22 @@ class Identity:
     @classmethod
     def load(cls, data_dir=DEFAULT_DATA_DIR):
         path = os.path.join(data_dir, IDENTITY_FILENAME)
-        data = _read_json(path)
-        if not data or data.get("version") != STATE_VERSION:
-            return cls(path)
-        build_number = data.get("build_number")
+        data = statefile.load(path)
+        installation_id, build_number, checked_at = (data.get(key) for key in ("installation_id", "build_number", "checked_at"))
+        # Each field is taken only if it has the type the rest of this class assumes, so a
+        # hand-edited file costs that field rather than a crash on every start.
         return cls(
             path,
-            installation_id=data.get("installation_id"),
+            installation_id=installation_id if isinstance(installation_id, str) else None,
             build_number=build_number if isinstance(build_number, int) else None,
-            checked_at=data.get("checked_at") or 0.0,
+            checked_at=checked_at if isinstance(checked_at, int | float) else 0.0,
         )
 
     def save(self):
         if not self._dirty:
             return
-        payload = {
-            "version": STATE_VERSION,
-            "installation_id": self.installation_id,
-            "build_number": self.build_number,
-            "checked_at": self.checked_at,
-        }
-        if _write_json_atomic(self.path, payload):
+        payload = {"installation_id": self.installation_id, "build_number": self.build_number, "checked_at": self.checked_at}
+        if statefile.save(self.path, payload):
             self._dirty = False
 
     def resolve_build_number(self, session, now=None):
@@ -403,10 +363,7 @@ class Identity:
 
 def load_cookies(data_dir=DEFAULT_DATA_DIR):
     """Cookies from a previous run, as a plain dict. Missing or corrupt reads as empty."""
-    data = _read_json(os.path.join(data_dir, COOKIE_FILENAME))
-    if not data or data.get("version") != STATE_VERSION:
-        return {}
-    jar = data.get("cookies")
+    jar = statefile.load(os.path.join(data_dir, COOKIE_FILENAME)).get("cookies")
     if not isinstance(jar, dict):
         return {}
     return {name: value for name, value in jar.items() if isinstance(value, str) and name not in UNPERSISTED_COOKIES}
@@ -421,4 +378,4 @@ def save_cookies(session, data_dir=DEFAULT_DATA_DIR):
         return
     if not jar:
         return
-    _write_json_atomic(os.path.join(data_dir, COOKIE_FILENAME), {"version": STATE_VERSION, "cookies": jar})
+    statefile.save(os.path.join(data_dir, COOKIE_FILENAME), {"cookies": jar})

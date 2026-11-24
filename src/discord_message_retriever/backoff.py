@@ -30,11 +30,10 @@ other, and clears the same bar for the same reasons; see its docstring for why t
 separate files rather than two fields.
 """
 
-import json
 import os
 import time
 
-from loguru import logger
+from discord_message_retriever import statefile
 
 # Beside logs/, relative so it follows wherever the tool is run from.
 DEFAULT_DATA_DIR = ".data"
@@ -50,8 +49,6 @@ SCHEDULE_SECONDS = (
     7 * 24 * 60 * 60,  # 1 week
     30 * 24 * 60 * 60,  # 1 month
 )
-
-STATE_VERSION = 1
 
 
 def format_delay(seconds):
@@ -91,43 +88,17 @@ class AccessBackoff:
         one must cost a slow run rather than a failed one.
         """
         path = os.path.join(data_dir, STATE_FILENAME)
-        try:
-            with open(path, encoding="utf-8") as handle:
-                data = json.load(handle)
-        except FileNotFoundError:
-            return cls(path)
-        except (OSError, json.JSONDecodeError) as exc:
-            logger.warning(f"Ignoring unreadable {path} ({exc}); every channel will be re-checked")
-            return cls(path)
-
-        if not isinstance(data, dict) or data.get("version") != STATE_VERSION:
-            logger.warning(f"Ignoring {path}: not a version {STATE_VERSION} state file")
-            return cls(path)
-
+        channels = statefile.load(path).get("channels")
         entries = {}
-        for channel_id, entry in (data.get("channels") or {}).items():
+        for channel_id, entry in (channels if isinstance(channels, dict) else {}).items():
             if isinstance(entry, dict) and isinstance(entry.get("failures"), int):
-                entries[str(channel_id)] = entry
+                entries[channel_id] = entry
         return cls(path, entries)
 
     def save(self):
         """Write the state back, if anything changed. Failure to save is not fatal."""
-        if not self._dirty:
-            return
-        try:
-            parent = os.path.dirname(self.path)
-            if parent:
-                os.makedirs(parent, exist_ok=True)
-            # Staged and renamed: a half-written state file would be discarded on the
-            # next load anyway, but silently losing the whole record to a crash mid-write
-            # is a worse trade than one extra rename.
-            partial = f"{self.path}.{os.getpid()}.part"
-            with open(partial, "w", encoding="utf-8") as handle:
-                json.dump({"version": STATE_VERSION, "channels": self._entries}, handle, indent=2)
-            os.replace(partial, self.path)
+        if self._dirty and statefile.save(self.path, {"channels": self._entries}):
             self._dirty = False
-        except OSError as exc:
-            logger.warning(f"Could not save {self.path}: {exc}")
 
     # -- the schedule ------------------------------------------------------------------
 

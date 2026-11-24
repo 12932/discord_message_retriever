@@ -46,16 +46,13 @@ damage as "start fresh". Concurrent top-ups share it; the atomic write keeps it
 uncorrupted and last-writer-wins loses at most one run's records.
 """
 
-import json
 import os
 import time
 
-from loguru import logger
-
+from discord_message_retriever import statefile
 from discord_message_retriever.backoff import DEFAULT_DATA_DIR
 
 STATE_FILENAME = "thread_dormancy.json"
-STATE_VERSION = 1
 
 # (quiet for longer than, check no more often than), slowest tier first: the first
 # threshold a thread clears wins. Anything quieter than none of them falls through to
@@ -99,41 +96,17 @@ class ThreadSchedule:
         than a failed one - every thread simply gets checked again.
         """
         path = os.path.join(data_dir, STATE_FILENAME)
-        try:
-            with open(path, encoding="utf-8") as handle:
-                data = json.load(handle)
-        except FileNotFoundError:
-            return cls(path)
-        except (OSError, json.JSONDecodeError) as exc:
-            logger.warning(f"Ignoring unreadable {path} ({exc}); every thread will be re-checked")
-            return cls(path)
-
-        if not isinstance(data, dict) or data.get("version") != STATE_VERSION:
-            logger.warning(f"Ignoring {path}: not a version {STATE_VERSION} state file")
-            return cls(path)
-
+        threads = statefile.load(path).get("threads")
         entries = {}
-        for thread_id, entry in (data.get("threads") or {}).items():
+        for thread_id, entry in (threads if isinstance(threads, dict) else {}).items():
             if isinstance(entry, dict) and isinstance(entry.get("last_checked"), int | float):
-                entries[str(thread_id)] = entry
+                entries[thread_id] = entry
         return cls(path, entries)
 
     def save(self):
         """Write the state back, if anything changed. Failure to save is not fatal."""
-        if not self._dirty:
-            return
-        try:
-            parent = os.path.dirname(self.path)
-            if parent:
-                os.makedirs(parent, exist_ok=True)
-            # Staged and renamed, so a crash mid-write cannot lose the whole record.
-            partial = f"{self.path}.{os.getpid()}.part"
-            with open(partial, "w", encoding="utf-8") as handle:
-                json.dump({"version": STATE_VERSION, "threads": self._entries}, handle, indent=2)
-            os.replace(partial, self.path)
+        if self._dirty and statefile.save(self.path, {"threads": self._entries}):
             self._dirty = False
-        except OSError as exc:
-            logger.warning(f"Could not save {self.path}: {exc}")
 
     # -- the schedule ------------------------------------------------------------------
 

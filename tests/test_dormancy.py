@@ -103,18 +103,14 @@ def test_state_round_trips_through_disk(tmp_path):
     state.record_check("901", now=1000)
     state.save()
 
+    on_disk = json.loads((path / "thread_dormancy.json").read_text())
+    assert on_disk == {"version": 1, "threads": {"900": {"last_checked": 1000}, "901": {"last_checked": 1000}}}
+
     reloaded = dormancy.ThreadSchedule.load(str(path))
 
     assert reloaded.tracked() == {"900", "901"}
     assert reloaded.due("900", content_age=30 * DAY, now=1000 + DAY) is False
     assert reloaded.due("900", content_age=30 * DAY, now=1000 + 8 * DAY) is True
-
-
-def test_saving_is_atomic_and_leaves_no_staging_file(tmp_path):
-    state = dormancy.ThreadSchedule(str(tmp_path / "s.json"))
-    state.record_check("900")
-    state.save()
-    assert [p.name for p in tmp_path.iterdir()] == ["s.json"]
 
 
 def test_a_clean_state_writes_nothing(tmp_path):
@@ -127,8 +123,7 @@ def test_a_clean_state_writes_nothing(tmp_path):
     "contents",
     [
         "not json at all",
-        '{"version": 999, "threads": {}}',
-        '["a list, not an object"]',
+        '{"version": 1, "threads": ["a list, not an object"]}',
         '{"version": 1, "threads": {"900": "not an entry"}}',
         '{"version": 1, "threads": {"900": {"last_checked": "soon"}}}',
     ],
@@ -143,18 +138,3 @@ def test_an_unusable_state_file_costs_a_slow_run_not_a_failed_one(tmp_path, cont
 
     assert state.tracked() == set()
     assert state.due("900", content_age=400 * DAY) is True, "unusable state re-checks everything"
-
-
-def test_missing_state_directory_is_not_an_error(tmp_path):
-    state = dormancy.ThreadSchedule.load(str(tmp_path / "never-created"))
-    assert state.due("900", content_age=400 * DAY) is True
-
-
-def test_saved_state_is_readable_json(tmp_path):
-    state = dormancy.ThreadSchedule(str(tmp_path / "s.json"))
-    state.record_check("900", now=1000)
-    state.save()
-
-    data = json.loads((tmp_path / "s.json").read_text())
-    assert data["version"] == dormancy.STATE_VERSION
-    assert data["threads"]["900"]["last_checked"] == 1000
