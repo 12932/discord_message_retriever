@@ -375,11 +375,7 @@ def test_end_to_end_idle_run_never_touches_the_search(monkeypatch, tmp_path):
     """The point of the feature: a run over an up-to-date log spends zero searches."""
     inner = paging_handler(list(LOGGED))
 
-    def with_guild_name(request):
-        url = str(request.url)
-        if "/guilds/" in url and "/channels" not in url:
-            return httpx.Response(200, json={"name": "TestGuild"})
-        return inner(request)
+    with_guild_name = inner
 
     handler, searched = searching_handler(with_guild_name)
     install_topup_client(monkeypatch, handler)
@@ -535,11 +531,7 @@ def test_planning_asks_nothing_about_a_channel_the_listings_described(monkeypatc
 def topup_api(monkeypatch):
     live = LOGGED + [message(i) for i in range(1100, 1130)]
 
-    def handler(request):
-        url = str(request.url)
-        if "/guilds/" in url and "/channels" not in url:
-            return httpx.Response(200, json={"name": "TestGuild"})
-        return paging_handler(live)(request)
+    handler = paging_handler(live)
 
     # topup imports build_client by name, so the binding to patch lives on topup.
     monkeypatch.setattr(
@@ -554,11 +546,7 @@ def topup_api(monkeypatch):
 def topup_api_nothing_new(monkeypatch):
     """A fake Discord holding exactly what the log already has, and nothing more."""
 
-    def handler(request):
-        url = str(request.url)
-        if "/guilds/" in url and "/channels" not in url:
-            return httpx.Response(200, json={"name": "TestGuild"})
-        return paging_handler(list(LOGGED))(request)
+    handler = paging_handler(list(LOGGED))
 
     install_topup_client(monkeypatch, handler)
 
@@ -576,10 +564,7 @@ def test_data_dir_is_forwarded_to_the_client_identity(monkeypatch, tmp_path):
     schedule, so every piece of machine-local state relocates together."""
     seen = {}
 
-    def handler(request):
-        if "/guilds/" in str(request.url) and "/channels" not in str(request.url):
-            return httpx.Response(200, json={"name": "TestGuild"})
-        return paging_handler(LOGGED)(request)
+    handler = paging_handler(LOGGED)
 
     def fake_build_client(token, data_dir=None):
         seen["data_dir"] = data_dir
@@ -610,10 +595,7 @@ def test_topup_fetches_attachments_for_the_new_messages(monkeypatch, tmp_path, s
     ]
     live = LOGGED + [newest]
 
-    def handler(request):
-        if "/guilds/" in str(request.url) and "/channels" not in str(request.url):
-            return httpx.Response(200, json={"name": "TestGuild"})
-        return paging_handler(live)(request)
+    handler = paging_handler(live)
 
     monkeypatch.setattr(
         topup,
@@ -658,10 +640,7 @@ def emote_topup_client(monkeypatch, content):
     """Install a fake Discord whose one new message carries `content`."""
     live = LOGGED + [message(1100, content=content)]
 
-    def handler(request):
-        if "/guilds/" in str(request.url) and "/channels" not in str(request.url):
-            return httpx.Response(200, json={"name": "TestGuild"})
-        return paging_handler(live)(request)
+    handler = paging_handler(live)
 
     install_topup_client(monkeypatch, handler)
 
@@ -787,8 +766,6 @@ def test_a_second_topup_run_fetches_nothing_at_all(monkeypatch, tmp_path):
 
     def handler(request):
         url = str(request.url)
-        if "/guilds/" in url and "/channels" not in url:
-            return httpx.Response(200, json={"name": "TestGuild"})
         if "/messages" in url and "search" not in url:
             fetched.append(url)
         return paging_handler(live)(request)
@@ -881,11 +858,7 @@ def test_no_append_writes_zstd_unless_told_not_to(topup_api, monkeypatch, tmp_pa
 
 
 def test_nothing_new_leaves_no_file_behind(monkeypatch, tmp_path):
-    def handler(request):
-        url = str(request.url)
-        if "/guilds/" in url and "/channels" not in url:
-            return httpx.Response(200, json={"name": "TestGuild"})
-        return paging_handler(list(LOGGED))(request)
+    handler = paging_handler(list(LOGGED))
 
     # topup imports build_client by name, so the binding to patch lives on topup.
     monkeypatch.setattr(
@@ -924,11 +897,7 @@ def test_truncated_topup_exits_nonzero(monkeypatch, tmp_path):
     # the simulated failure would never fire.
     pager = paging_handler(live, die_after_pages=1)
 
-    def handler(request):
-        url = str(request.url)
-        if "/guilds/" in url and "/channels" not in url:
-            return httpx.Response(200, json={"name": "TestGuild"})
-        return pager(request)
+    handler = pager
 
     # topup imports build_client by name, so the binding to patch lives on topup.
     monkeypatch.setattr(
@@ -964,11 +933,7 @@ def test_new_channels_are_topped_up_by_default(monkeypatch, tmp_path):
     live = LOGGED + [message(i, channel_id="555") for i in range(5000, 5003)]
     pager = paging_handler(live)
 
-    def handler(request):
-        url = str(request.url)
-        if "/guilds/" in url and "/channels" not in url:
-            return httpx.Response(200, json={"name": "TestGuild"})
-        return pager(request)
+    handler = pager
 
     install_topup_client(monkeypatch, handler)
     log = write_log(tmp_path, LOGGED)
@@ -990,8 +955,6 @@ def test_new_threads_are_discovered_and_fetched(monkeypatch, tmp_path):
         url = str(request.url)
         if url.split("?")[0].endswith("/threads/active"):
             return httpx.Response(200, json={"threads": [{"id": "900", "parent_id": "100"}]})
-        if "/guilds/" in url and "/channels" not in url:
-            return httpx.Response(200, json={"name": "TestGuild"})
         return pager(request)
 
     install_topup_client(monkeypatch, handler)
@@ -1027,10 +990,7 @@ def test_topup_excludes_a_channel_already_in_the_log(monkeypatch, tmp_path):
     live = logged + [message(2000, channel_id="100"), message(2001, channel_id="200")]
     pager = paging_handler(live)
 
-    def handler(request):
-        if "/guilds/" in str(request.url) and "/channels" not in str(request.url):
-            return httpx.Response(200, json={"name": "TestGuild"})
-        return pager(request)
+    handler = pager
 
     install_topup_client(monkeypatch, handler)
     log = write_log(tmp_path, logged)
@@ -1051,8 +1011,6 @@ def test_topup_excludes_a_newly_discovered_channel_by_name(monkeypatch, tmp_path
         # A named listing so the name pattern has something to resolve against.
         if "/guilds/" in url and url.split("?")[0].endswith("/channels"):
             return httpx.Response(200, json=[{"id": "100", "type": 0, "name": "general"}, {"id": "555", "type": 0, "name": "mod-log"}])
-        if "/guilds/" in url and "/channels" not in url:
-            return httpx.Response(200, json={"name": "TestGuild"})
         return pager(request)
 
     install_topup_client(monkeypatch, handler)
@@ -1075,8 +1033,6 @@ def test_topup_excludes_a_thread_under_an_excluded_parent(monkeypatch, tmp_path)
             return httpx.Response(200, json={"threads": [{"id": "900", "parent_id": "555", "type": 11}]})
         if "/guilds/" in url and url.split("?")[0].endswith("/channels"):
             return httpx.Response(200, json=[{"id": "100", "type": 0, "name": "general"}, {"id": "555", "type": 15, "name": "mod-forum"}])
-        if "/guilds/" in url and "/channels" not in url:
-            return httpx.Response(200, json={"name": "TestGuild"})
         return pager(request)
 
     install_topup_client(monkeypatch, handler)
@@ -1096,8 +1052,6 @@ def test_failed_discovery_makes_the_topup_exit_nonzero(monkeypatch, tmp_path):
         url = str(request.url)
         if "/guilds/" in url and url.split("?")[0].endswith("/channels"):
             return httpx.Response(500)
-        if "/guilds/" in url and "/channels" not in url:
-            return httpx.Response(200, json={"name": "TestGuild"})
         return pager(request)
 
     install_topup_client(monkeypatch, handler)
@@ -1287,11 +1241,7 @@ def test_interrupt_during_planning_still_saves_and_summarises(monkeypatch, tmp_p
 
     monkeypatch.setattr(topup, "plan_targets", interrupted_plan)
 
-    def handler(request):
-        url = str(request.url)
-        if "/guilds/" in url and "/channels" not in url:
-            return httpx.Response(200, json={"name": "TestGuild"})
-        return paging_handler(list(LOGGED))(request)
+    handler = paging_handler(list(LOGGED))
 
     install_topup_client(monkeypatch, handler)
     log = write_log(tmp_path, LOGGED)
@@ -1398,8 +1348,6 @@ def test_hidden_channels_are_not_asked_about_twice(monkeypatch, tmp_path):
 
     def handler(request):
         url = str(request.url)
-        if "/guilds/" in url and "/channels" not in url:
-            return httpx.Response(200, json={"name": "TestGuild"})
         channel = url.split("/channels/")[1].split("/")[0].split("?")[0] if "/channels/" in url else ""
         if channel in hidden:
             asked.append(url)
@@ -1430,8 +1378,6 @@ def test_recheck_all_ignores_the_schedule(monkeypatch, tmp_path):
 
     def handler(request):
         url = str(request.url)
-        if "/guilds/" in url and "/channels" not in url:
-            return httpx.Response(200, json={"name": "TestGuild"})
         if "/channels/100" in url and "/messages" not in url:
             asked.append(url)
             return httpx.Response(403)
@@ -1456,8 +1402,6 @@ def test_regaining_access_clears_the_backoff(monkeypatch, tmp_path):
 
     def handler(request):
         url = str(request.url)
-        if "/guilds/" in url and "/channels" not in url:
-            return httpx.Response(200, json={"name": "TestGuild"})
         if denied["value"] and "/channels/100" in url and "/messages" not in url:
             return httpx.Response(403)
         return paging_handler(LOGGED + [message(1100)])(request)
@@ -1489,8 +1433,6 @@ def test_a_rate_limit_never_counts_as_lost_access(monkeypatch, tmp_path):
 
     def handler(request):
         url = str(request.url)
-        if "/guilds/" in url and "/channels" not in url:
-            return httpx.Response(200, json={"name": "TestGuild"})
         if "/channels/100" in url and "/messages" not in url:
             calls["n"] += 1
             # Throttle every describe attempt, so the probe exhausts its retries.
@@ -1527,8 +1469,6 @@ def thread_guild(logged, threads, denied=()):
         asked.append(url)
         if url.split("?")[0].endswith("/threads/active"):
             return httpx.Response(200, json={"threads": threads})
-        if "/guilds/" in url and "/channels" not in url:
-            return httpx.Response(200, json={"name": "TestGuild"})
         return pager(request)
 
     return handler, asked
@@ -1647,8 +1587,6 @@ def test_a_deferred_thread_never_loses_a_message(monkeypatch, tmp_path):
         asked.append(url)
         if url.split("?")[0].endswith("/threads/active"):
             return httpx.Response(200, json={"threads": threads})
-        if "/guilds/" in url and "/channels" not in url:
-            return httpx.Response(200, json={"name": "TestGuild"})
         return state["pager"](request)
 
     install_topup_client(monkeypatch, handler)
@@ -1700,8 +1638,6 @@ def test_a_truncated_thread_is_not_recorded_as_checked(monkeypatch, tmp_path):
         url = str(request.url)
         if url.split("?")[0].endswith("/threads/active"):
             return httpx.Response(200, json={"threads": [thread_object("900")]})
-        if "/guilds/" in url and "/channels" not in url:
-            return httpx.Response(200, json={"name": "TestGuild"})
         return pager(request)
 
     install_topup_client(monkeypatch, handler)
@@ -1871,10 +1807,7 @@ def _topup_with_one_new_image(monkeypatch, tmp_path, extra_args):
     ]
     live = LOGGED + [newest]
 
-    def handler(request):
-        if "/guilds/" in str(request.url) and "/channels" not in str(request.url):
-            return httpx.Response(200, json={"name": "TestGuild"})
-        return paging_handler(live)(request)
+    handler = paging_handler(live)
 
     monkeypatch.setattr(topup, "build_client", lambda token, data_dir=None: httpx.Client(transport=httpx.MockTransport(handler), timeout=5))
     monkeypatch.setenv("DISCORD_TOKEN", "test")
