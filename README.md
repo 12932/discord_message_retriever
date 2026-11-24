@@ -53,7 +53,7 @@ uv run discord-message-retriever <id> <json|txt> <guild|channel|dm> \
 | Form | Example |
 |---|---|
 | a Discord message id | `1380972639073472543` |
-| an absolute date | `2023-01-01` |
+| an absolute date | `2023-01-01`, `2023-01-01T18:30`, `2023-01`, `2023` |
 | a relative phrase | `2 months ago`, `1 day ago`, `3 hours ago` |
 
 The message id is the most precise of the three, and the one a log already gives you:
@@ -61,7 +61,9 @@ paste back the id of the last message you kept and the run resumes exactly after
 are used as-is rather than converted to a time and back, so the message you name is never
 re-fetched. Phrases of a day or coarser are floored to midnight UTC, which keeps a
 re-run's cursor stable; anything finer is taken literally, so `3 hours ago` means three
-hours rather than the start of today.
+hours rather than the start of today. A relative phrase is exactly a whole number and a
+unit; anything looser (`1,000 days ago`, `10.5 hours ago`) is refused rather than guessed
+at. Dates are ISO 8601, read as UTC unless they carry an offset.
 
 `--download-attachments` is covered in its own section below, along with the flags that
 tune it. Custom emotes and stickers are collected by default and need no flag; see
@@ -274,8 +276,9 @@ tick, not the ones behind it.
 A run cut short is resumed by simply running it again: anything already fetched —
 finished, kept-as-original, or still spooled — is left alone, so only what is missing
 gets pulled. Writes are atomic — staged as `.part` and renamed only when complete — so
-even a hard kill or power cut cannot leave a half-written file that a resume would
-mistake for a finished one.
+a killed run cannot leave a half-written file that a resume would mistake for a finished
+one. That is a promise about the process, not the machine: nothing is fsynced, so a
+power cut or a system crash in the seconds after a write can still lose it.
 
 Those staging files are cleaned up too. Writes into the store stage in one flat
 `attachments/.staging/` directory rather than beside the blob each will become, so finding
@@ -288,12 +291,16 @@ work in progress is never touched. The emote and sticker directories get the sam
 A CDN `429` or `5xx` says nothing against the link, so it is retried up to ten times,
 waiting out `retry-after` when one is sent, all within the download's one-minute deadline.
 Download failures are recorded in `attachments.failed.jsonl`
-beside the directory as they happen and make the run exit 1 — but retry soon, before the
-links expire.
+beside the directory as they happen and make the run exit 1. Retry them soon, before the
+links expire, with `discord-attachment-rescue attachments.failed.jsonl`; re-running a
+top-up will not, because its cursor has already moved past those messages.
 
-Because downloads run alongside the walk, a Ctrl-C finds most of them already done. The
-unresolved tail — jobs still in flight or never started, signed URLs included — is saved
-to `attachments.rescue.jsonl` instead of being dropped. Fetch them with:
+Because downloads run alongside the walk, an interrupted run finds most of them already
+done. The unresolved tail — jobs still in flight or never started, signed URLs included —
+is saved to `attachments.rescue.jsonl` instead of being dropped. That holds however the
+walk ended short: Ctrl-C, `kill`, a systemd stop, a closed terminal or dropped ssh
+session (SIGTERM and SIGHUP take the Ctrl-C path), or a failure such as a revoked token.
+Only `kill -9`, an OOM kill or a power cut gets past it. Fetch them with:
 
 ```sh
 uv run discord-attachment-rescue attachments.rescue.jsonl
@@ -544,6 +551,10 @@ uv run discord-log-topup logs/....jsonl --download-attachments # and their attac
 uv run discord-log-topup logs/....jsonl --no-append            # snapshot; log untouched
 ```
 
+A log is held for the length of a top-up, so a second one pointed at the same log - a
+cron run overlapping a manual one - exits 1 at once instead of appending every new
+message a second time. (Not on Windows, which has no advisory locks.)
+
 **The log is grown in place**, which is what makes "the log is its own state file" true —
 the cursor only advances if the new messages land where the next run will look for them.
 Run it again tomorrow and it fetches exactly what tomorrow added.
@@ -556,8 +567,8 @@ the ones that did not. Point a later top-up at that snapshot and every quiet cha
 missing from it, so each is treated as a channel never seen before and read from its
 creation. Snapshots have to be merged back by hand, or not chained at all.
 
-It takes the same `--download-attachments` flags as the retriever, into the same flat
-`attachments/` directory. A top-up is a live fetch, so the CDN links it receives are
+It takes the same `--download-attachments` flags as the retriever, into the same
+`attachments/` store. A top-up is a live fetch, so the CDN links it receives are
 freshly signed — the expiry that rules out back-filling an old log does not apply.
 
 Emotes and stickers come along by default here too, and a top-up is the case that most
@@ -570,7 +581,7 @@ The log is its own state file. Each channel's newest recorded message id becomes
 cursor for that channel, so there is no sidecar checkpoint that can drift out of sync
 with what is actually on disk, and re-running is a no-op when nothing is new.
 
-Idle channels are not searched. The planning probe already fetches each channel's
+Idle channels are not searched. Discovery's listings already return each channel's
 object, and its `last_message_id` says whether anything has been posted past the log's
 cursor; when nothing has, the search-count request - the most aggressively rate-limited
 call in the run - is skipped and the channel's estimate is simply zero. The verdict
@@ -587,6 +598,16 @@ the log was taken, and — because "new" means "not in the log" — channels you
 read back then and have since regained access to. Note that the first top-up after
 upgrading will fetch every pre-existing thread the log never covered, which can make
 that one run large.
+
+Discovery covers what the log was taken for, which it reads from the id in the log's
+`discord_log_<id>_...` name. A guild log discovers the whole guild. A log taken with
+`<channel> json channel` stays inside that channel and its threads, so topping it up
+does not pull the rest of the guild into it. A renamed log no longer says which it is
+and is treated as a guild log.
+
+A rejected token (HTTP 401) stops the run at once with exit 1, for every tool. It is
+never counted as a channel refusing access, so an expired token cannot teach the access
+backoff below anything.
 
 Exits 1 if any channel was left incomplete or discovery could not be completed, so
 re-running until it exits 0 is safe and converges. JSONL only: the text format does not
@@ -622,9 +643,11 @@ check falls due, on a schedule that widens the longer it keeps refusing:
 | 4 | 1 week |
 | 5+ | 1 month (cap) |
 
-This applies in all three places a hidden channel used to cost requests: the planning
-probe, the guild lookup that discovery starts from (channels still answering are tried
-first), and the per-channel archived-thread listing.
+This applies in all three places a hidden channel used to cost requests: planning, the
+guild lookup that discovery starts from (channels still answering are tried first), and
+the per-channel archived-thread listing. Planning itself now asks only about targets the
+guild and thread listings did not return; a listed channel that refuses us is caught by
+the fetch, which records the refusal the same way.
 
 State lives in `.data/channel_access.json`, one flat file keyed by channel id — snowflakes
 are globally unique, so there is nothing to namespace by, the same argument the flat
@@ -669,10 +692,10 @@ how a request looks, not what it fetches, so they sit outside this argument.)
 ## Threads that have gone quiet
 
 A large guild accumulates threads without limit — a forum post from two years ago *is* a
-thread, and once it is in the log it is in the target list forever. Each one costs two
-requests on every run: the planning probe, then the message walk. Five thousand dead
-threads is roughly ten thousand requests per top-up, and the damage is the same as the
-one above: the volume pushes the whole serial run into 429 territory.
+thread, and once it is in the log it is in the target list forever. Each one costs a
+request on every run, to be told there is nothing new. Five thousand dead threads is
+five thousand requests per top-up, and the damage is the same as the one above: the
+volume pushes the whole serial run into 429 territory.
 
 So a thread nobody has posted in for a long time is checked on a slower cadence:
 
@@ -724,8 +747,8 @@ and are not listed at all, so they cannot be identified as threads and are check
 run exactly as before. A guild whose junk threads are mostly private will see less benefit.
 
 Note that discovery's own cost is unchanged — listing archived threads still takes about
-one request per hundred threads per parent channel, every run. This removes the two
-requests *per thread*, which is the part that scales with the junk.
+one request per hundred threads per parent channel, every run. This removes the
+request *per thread*, which is the part that scales with the junk.
 
 ## Staying under the rate limits
 
