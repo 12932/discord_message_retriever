@@ -52,7 +52,6 @@ import itertools
 import json
 import os
 import queue
-import re
 import shutil
 import signal
 import subprocess
@@ -287,22 +286,6 @@ def collect_jobs(message):
     return jobs
 
 
-_ATTACHMENT_URL_CHANNEL = re.compile(r"/attachments/(\d+)/\d+/")
-
-
-def channel_id_from_url(url):
-    """The channel id embedded in a Discord CDN attachment URL, or None.
-
-    The path is `.../attachments/{channel_id}/{attachment_id}/{filename}` and never
-    expires - only the `ex`/`is`/`hm` signature in the query string does - so this still
-    works on a URL whose signature is long dead. It exists for jobs saved before
-    `collect_jobs` started recording `channel_id` directly: an old `.failed.jsonl` or
-    `.rescue.jsonl` file has no such field, only the URL it was found in.
-    """
-    match = _ATTACHMENT_URL_CHANNEL.search(url or "")
-    return match.group(1) if match else None
-
-
 def refresh_job_url(job, fetch_message):
     """Ask Discord for a live copy of `job`'s message and pull a freshly signed URL from it.
 
@@ -317,9 +300,9 @@ def refresh_job_url(job, fetch_message):
     still valid - never needs one.
     """
     tag = f"Attachment {job['attachment_id']} ({job.get('filename') or 'unnamed'})"
-    channel_id = job.get("channel_id") or channel_id_from_url(job.get("url"))
+    channel_id = job.get("channel_id")
     if not channel_id:
-        logger.warning(f"{tag}: no channel id on the job or embedded in its URL - cannot ask Discord to refresh it")
+        logger.warning(f"{tag}: no channel id on the job - cannot ask Discord to refresh it")
         return None
     message = fetch_message(channel_id, job["message_id"])
     if not message:
@@ -331,7 +314,7 @@ def refresh_job_url(job, fetch_message):
             if not fresh_url:
                 logger.warning(f"{tag}: message {job['message_id']} refetched fine but its own attachment record has no url")
                 return None
-            return {**job, "channel_id": channel_id, "url": fresh_url}
+            return {**job, "url": fresh_url}
     logger.info(f"{tag}: message {job['message_id']} refetched fine, but no longer carries this attachment (likely edited)")
     return None
 
@@ -1589,72 +1572,6 @@ def run_attachment_phase(jobs, outdir, settings, compress=True, fetch_message=No
 # --- store maintenance ----------------------------------------------------------------
 
 
-def legacy_files(outdir):
-    """Pre-content-addressing files: `{message_id}_{attachment_id}.{ext}` at the top level.
-
-    Only the top level, and only names of that exact shape - `blobs/` is a directory and
-    is skipped, as are staging files and dotfiles.
-    """
-    found = []
-    try:
-        entries = sorted(os.scandir(outdir), key=lambda e: e.name)
-    except OSError:
-        return found
-    for entry in entries:
-        if not entry.is_file() or entry.name.startswith(".") or entry.name.endswith(".part"):
-            continue
-        stem = os.path.splitext(entry.name)[0]
-        message_id, _, attachment_id = stem.partition("_")
-        if message_id.isdigit() and attachment_id.isdigit():
-            found.append((entry.name, message_id, attachment_id))
-    return found
-
-
-def reindex_legacy(outdir):
-    """Give every pre-content-addressing file an index entry, in place. Returns the count.
-
-    Files named `{message_id}_{attachment_id}.{ext}` predate the blob store and stay
-    exactly where they are: moving a 200 GB archive to rename it would be a long, risky
-    no-op. They get `legacy` entries instead, which say where the bytes are without
-    claiming a digest.
-
-    Deliberately without one. A legacy file is already *encoded* AVIF, so its hash could
-    never match the hash of a freshly downloaded original - they are outside the dedup
-    domain by construction, and hashing them would only produce keys nothing will ever
-    look up. Resume is all these entries are for.
-
-    Idempotent: attachment ids already in the index are skipped, so it can be re-run.
-    """
-    files = legacy_files(outdir)
-    if not files:
-        logger.info(f"No pre-content-addressing files found in {outdir}")
-        return 0
-
-    index = AttachmentIndex.load(outdir)
-    added = 0
-    try:
-        for name, message_id, attachment_id in files:
-            if attachment_id in index:
-                continue
-            index.append(
-                {
-                    "message_id": message_id,
-                    "attachment_id": attachment_id,
-                    "legacy": True,
-                    "stored_as": name,
-                }
-            )
-            added += 1
-    finally:
-        index.close()
-
-    skipped = len(files) - added
-    logger.info(
-        f"Recorded {added:,} pre-existing attachment(s) in {index_path(outdir)}" + (f"; {skipped:,} already known" if skipped else "")
-    )
-    return added
-
-
 def verify_store(outdir):
     """Cross-check the index against the store. Returns (counts, orphans, dangling).
 
@@ -1914,29 +1831,6 @@ def compress_main():
         sys.exit(1)
 
 
-def reindex_main():
-    """Entry point for discord-attachment-reindex: index files stored before hashing.
-
-    Run this once on an attachment directory that predates content addressing. Without it
-    those files are invisible to resume, and a later run would fetch and store them a
-    second time under their content hash.
-    """
-    parser = argparse.ArgumentParser(
-        description=(
-            "Record pre-content-addressing attachments in the index so future runs know "
-            "they are already stored. Files are left exactly where they are; nothing is "
-            "moved, hashed or re-encoded. Idempotent."
-        )
-    )
-    parser.add_argument(
-        "--attachment-dir",
-        default=DEFAULT_ATTACHMENT_DIR,
-        help=f"Attachment directory to index (default: {DEFAULT_ATTACHMENT_DIR})",
-    )
-    args = parser.parse_args()
-    reindex_legacy(args.attachment_dir)
-
-
 def verify_main():
     """Entry point for discord-attachment-verify: does the index match the store?
 
@@ -1998,7 +1892,7 @@ def add_tuning_arguments(parser):
         "--attachment-dir",
         default=DEFAULT_ATTACHMENT_DIR,
         help=(
-            f"Flat directory to store attachments in (default: {DEFAULT_ATTACHMENT_DIR}). "
+            f"Directory to store attachments in (default: {DEFAULT_ATTACHMENT_DIR}). "
             f"Anything already there is left alone, so a re-run only fetches what is missing."
         ),
     )

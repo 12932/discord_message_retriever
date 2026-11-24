@@ -49,6 +49,7 @@ def job(kind="image", message_id="111", attachment_id="222", filename="a.png", s
     return {
         "message_id": message_id,
         "attachment_id": attachment_id,
+        "channel_id": "1",
         "url": f"https://cdn.discordapp.com/attachments/1/{attachment_id}/{filename}",
         "filename": filename,
         "size": size,
@@ -240,26 +241,13 @@ def test_collect_jobs_includes_forwarded_attachments():
 # --- refreshing a stale signed URL ------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    ("url", "expected"),
-    [
-        ("https://cdn.discordapp.com/attachments/100/77/pic.png?ex=1", "100"),
-        ("https://media.discordapp.net/attachments/12345/999/x.jpg", "12345"),
-        ("not a url", None),
-        (None, None),
-    ],
-)
-def test_channel_id_from_url(url, expected):
-    assert attachments.channel_id_from_url(url) == expected
-
-
 def test_refresh_job_url_swaps_in_the_freshly_signed_url():
     single = job(attachment_id="77")
     before = dict(single)
     fresh_message = {"attachments": [{"id": "77", "url": "https://cdn.discordapp.com/attachments/1/77/a.png?ex=fresh"}]}
 
     def fetch_message(channel_id, message_id):
-        assert channel_id == "1", "must fall back to the id embedded in the job's own URL"
+        assert channel_id == "1"
         assert message_id == single["message_id"]
         return fresh_message
 
@@ -268,18 +256,6 @@ def test_refresh_job_url_swaps_in_the_freshly_signed_url():
     assert refreshed["url"] == "https://cdn.discordapp.com/attachments/1/77/a.png?ex=fresh"
     assert refreshed["channel_id"] == "1"
     assert single == before, "the original job must be untouched"
-
-
-def test_refresh_job_url_prefers_a_recorded_channel_id_over_the_url():
-    single = {**job(), "channel_id": "999"}
-    seen = []
-
-    def fetch_message(channel_id, message_id):
-        seen.append(channel_id)
-        return {"attachments": [{"id": single["attachment_id"], "url": "https://cdn/refreshed"}]}
-
-    attachments.refresh_job_url(single, fetch_message)
-    assert seen == ["999"]
 
 
 def test_refresh_job_url_finds_a_forwarded_attachment():
@@ -301,8 +277,8 @@ def test_refresh_job_url_gives_up_when_the_attachment_cannot_be_recovered(fetch_
     assert attachments.refresh_job_url(job(attachment_id="77"), fetch_message) is None
 
 
-def test_refresh_job_url_without_any_channel_id_gives_up():
-    single = {**job(), "channel_id": "", "url": "not a discord cdn url"}
+def test_refresh_job_url_without_a_channel_id_gives_up():
+    single = {**job(), "channel_id": ""}
     assert attachments.refresh_job_url(single, lambda c, m: pytest.fail("must not be called")) is None
 
 
@@ -1397,6 +1373,7 @@ def test_rescue_refreshes_an_expired_link_via_the_discord_api(tmp_path, monkeypa
     saved = {
         "message_id": "1100",
         "attachment_id": "77",
+        "channel_id": "100",
         "url": stale_url,
         "filename": "pic.png",
         "size": 100,
@@ -1996,47 +1973,18 @@ def test_summarise_reports_duplicates():
     assert "duplicate=3" in text
 
 
-# --- reindex and verify ---------------------------------------------------------------
+# --- verify ---------------------------------------------------------------------------
 
 
-def test_reindex_records_pre_hashing_files_without_moving_them(tmp_path):
-    outdir = tmp_path / "att"
-    outdir.mkdir()
-    (outdir / "1002_77.avif").write_bytes(b"old encoded bytes")
-    (outdir / "1005_88.mp3").write_bytes(b"old audio")
-    # None of these are attachments and must be left alone.
-    (outdir / ".DS_Store").write_bytes(b"litter")
-    (outdir / "notes.txt").write_bytes(b"not an attachment")
-    (outdir / f"{'a' * 64}.avif.1.2.3.part").write_bytes(b"a torso")
-    (outdir / attachments.BLOB_DIR).mkdir()
-
-    added = attachments.reindex_legacy(str(outdir))
-
-    assert added == 2
-    records = refs_in(outdir)
-    assert {r["attachment_id"] for r in records} == {"77", "88"}
-    assert all(r["legacy"] for r in records)
-    # No digest: a legacy file is already encoded, so its hash could never match a source.
-    assert not any("sha256" in r for r in records)
-    assert (outdir / "1002_77.avif").read_bytes() == b"old encoded bytes"
-
-
-def test_reindex_is_idempotent(tmp_path):
-    outdir = tmp_path / "att"
-    outdir.mkdir()
-    (outdir / "1002_77.avif").write_bytes(b"old")
-
-    assert attachments.reindex_legacy(str(outdir)) == 1
-    assert attachments.reindex_legacy(str(outdir)) == 0
-    assert len(refs_in(outdir)) == 1
-
-
-def test_reindexed_files_are_skipped_by_a_later_run(tmp_path, settings, stub_download):
-    """The whole point of reindexing: a pre-hashing file is not fetched a second time."""
+def test_an_index_line_from_before_hashing_still_counts_as_stored(tmp_path, settings, stub_download):
+    """The retired reindex tool wrote `legacy` lines naming a top-level file. A store
+    that has them must go on skipping those attachments and verifying clean."""
     outdir = tmp_path / "att"
     outdir.mkdir()
     (outdir / "111_222.avif").write_bytes(b"stored before hashing")
-    attachments.reindex_legacy(str(outdir))
+    index = attachments.AttachmentIndex(attachments.index_path(str(outdir)))
+    index.append({"message_id": "111", "attachment_id": "222", "legacy": True, "stored_as": "111_222.avif"})
+    index.close()
     calls = stub_download({job()["url"]: make_image_bytes()})
 
     pool = attachments.DownloadPool(str(outdir), settings)
@@ -2047,7 +1995,8 @@ def test_reindexed_files_are_skipped_by_a_later_run(tmp_path, settings, stub_dow
         pool.close()
 
     assert calls == [], "the legacy entry answered for it"
-    assert pool.counts[attachments.STATUS_EXISTS] == 1
+    counts, orphans, dangling = attachments.verify_store(str(outdir))
+    assert (counts["legacy"], orphans, dangling) == (1, [], [])
 
 
 def test_verify_is_quiet_on_a_consistent_store(tmp_path, settings, stub_download, threaded_pool):

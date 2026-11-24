@@ -244,21 +244,6 @@ uv run discord-attachment-verify --list   # and name every disagreement
 `verify` exits 1 when it finds an orphan blob or a dangling entry, so it can be run from
 cron.
 
-### Upgrading an existing attachment directory
-
-Attachments stored before this change are named `<message_id>_<attachment_id>.<ext>`. They
-stay exactly where they are — moving a large archive to rename it would be a long, risky
-no-op — but they need index entries, or a later run will fetch and store them a second time
-under their content hash:
-
-```sh
-uv run discord-attachment-reindex
-```
-
-Run once, idempotent, and it moves nothing. Note those files are already *encoded* AVIF, so
-their hashes could never match a freshly downloaded original: they are outside the dedup
-domain by construction, and the tool deliberately does not hash them.
-
 ### One caveat, for videos
 
 A video is never downloaded — only its first frame, extracted by ffmpeg — so the hashed

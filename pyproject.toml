@@ -21,7 +21,6 @@ discord-log-topup = "discord_message_retriever.topup:main"
 discord-message-deleter = "discord_message_retriever.deleter:main"
 discord-attachment-rescue = "discord_message_retriever.attachments:main"
 discord-attachment-compress = "discord_message_retriever.attachments:compress_main"
-discord-attachment-reindex = "discord_message_retriever.attachments:reindex_main"
 discord-attachment-verify = "discord_message_retriever.attachments:verify_main"
 discord-emote-download = "discord_message_retriever.emotes:main"
 
