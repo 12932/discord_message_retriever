@@ -20,13 +20,14 @@ from alive_progress import alive_bar
 from loguru import logger
 
 from discord_message_retriever import retriever
+from discord_message_retriever.cli import entry_point
 from discord_message_retriever.logfile import iter_log
 from discord_message_retriever.retriever import (
     DiscordAccessError,
     DiscordApiError,
     build_client,
+    describe_channel,
     get_auth_token,
-    get_channel_name,
     iter_message_pages,
     timestamp_from_snowflake,
 )
@@ -91,7 +92,7 @@ def diff_channel(channel_id, logged, bar=None):
     Each live page is compared as it arrives and then dropped: all that is kept of the
     live range is which logged ids it still holds, and the messages whose content changed.
     """
-    name, _ = get_channel_name(channel_id)
+    name = describe_channel(channel_id).name
     report = ChannelReport(channel_id=channel_id, name=name, logged_count=len(logged))
 
     first_id, last_id = min(logged), max(logged)
@@ -220,6 +221,7 @@ def build_report(reports, log_path, logged_total):
     return out
 
 
+@entry_point
 def main():
     parser = argparse.ArgumentParser(
         description="Diff a JSONL Discord log against the guild as it is now, listing messages that have since disappeared."

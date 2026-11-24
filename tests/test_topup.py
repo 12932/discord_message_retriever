@@ -39,15 +39,15 @@ def write_log(tmp_path, messages, name="log.jsonl"):
 # --- working out where the log left off ----------------------------------------------
 
 
-def test_latest_by_channel_finds_the_high_water_mark():
+def test_the_log_scan_finds_each_channels_high_water_mark(tmp_path):
     messages = [message(i, channel_id="10") for i in (500, 900, 700)]
     messages += [message(i, channel_id="20") for i in (100, 300)]
-    assert logfile.latest_by_channel(messages) == {"10": 900, "20": 300}
+    assert logfile.scan_log(write_log(tmp_path, messages)) == (5, {"10": 900, "20": 300})
 
 
-def test_latest_is_unaffected_by_log_ordering():
-    forwards = logfile.latest_by_channel([message(i) for i in range(1000, 1010)])
-    backwards = logfile.latest_by_channel([message(i) for i in range(1009, 999, -1)])
+def test_the_high_water_mark_is_unaffected_by_log_ordering(tmp_path):
+    forwards = logfile.scan_log(write_log(tmp_path, [message(i) for i in range(1000, 1010)], "forwards.jsonl"))
+    backwards = logfile.scan_log(write_log(tmp_path, [message(i) for i in range(1009, 999, -1)], "backwards.jsonl"))
     assert forwards == backwards
 
 
@@ -122,7 +122,7 @@ def test_topping_up_twice_is_idempotent(mock_api):
     fetched = [json.loads(retriever.write_queue.get()) for _ in range(first)]
 
     # Feed the first run's output back in, exactly as appending to the log would.
-    new_high_water = logfile.latest_by_channel(LOGGED + fetched)["100"]
+    new_high_water = max(int(m["id"]) for m in LOGGED + fetched)
     second, _ = topup.topup_channel("100", after_id=new_high_water)
 
     assert first == 20
@@ -750,8 +750,7 @@ def test_appended_log_is_a_valid_input_for_a_further_topup(topup_api, monkeypatc
     monkeypatch.setattr("sys.argv", ["prog", str(log)])
     run_topup()
 
-    reloaded = logfile.load_log(log)
-    assert logfile.latest_by_channel(reloaded) == {"100": 1129}
+    assert logfile.scan_log(log) == (len(LOGGED) + 30, {"100": 1129})
 
 
 def test_a_second_topup_run_fetches_nothing_at_all(monkeypatch, tmp_path):
@@ -805,7 +804,7 @@ def test_append_repairs_a_log_whose_final_line_has_no_newline(topup_api, monkeyp
 
 def write_zstd_log(tmp_path, messages, name="log.jsonl.zst"):
     path = tmp_path / name
-    with logfile.open_log_writer(path, frame_lines=40) as writer:
+    with logfile.LogWriter(path, frame_lines=40) as writer:
         for msg in messages:
             writer.write_line(json.dumps(msg))
     return path
@@ -1195,7 +1194,7 @@ def test_a_write_failure_at_close_fails_the_run(topup_api, monkeypatch, tmp_path
         def close(self):
             raise OSError(errno.ENOSPC, "No space left on device")
 
-    monkeypatch.setattr(logfile, "open_log_writer", FullDisk)
+    monkeypatch.setattr(logfile, "LogWriter", FullDisk)
     log = write_log(tmp_path, LOGGED)
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["prog", str(log)])

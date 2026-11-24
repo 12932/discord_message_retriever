@@ -117,11 +117,6 @@ class LogWriter:
         self.close()
 
 
-def open_log_writer(path, **kwargs):
-    """A LogWriter for `path`: zstd if the file already is, or if it is new and named so."""
-    return LogWriter(path, **kwargs)
-
-
 def ensure_trailing_newline(path):
     """Terminate `path`'s final line if an interrupted writer left it unfinished.
 
@@ -344,19 +339,6 @@ def iter_log(path):
         logger.warning(f"Skipped {skipped} line(s) that were not usable Discord messages")
 
 
-def load_log(path):
-    """Parse a JSONL log into a list of message dicts, skipping unparseable lines.
-
-    Costs several times the log's size in memory, so anything that can work from a
-    stream should use iter_log or scan_log instead.
-    """
-    messages = list(iter_log(path))
-    if not messages:
-        logger.error(f"No usable messages found in {path}")
-        sys.exit(1)
-    return messages
-
-
 def scan_log(path):
     """(message_count, latest_by_channel) from one streaming pass over the log.
 
@@ -376,14 +358,3 @@ def scan_log(path):
         logger.error(f"No usable messages found in {path}")
         sys.exit(1)
     return count, latest
-
-
-def latest_by_channel(messages):
-    """Map channel id -> highest message id already logged, as an int."""
-    latest = {}
-    for message in messages:
-        channel_id = message["channel_id"]
-        message_id = int(message["id"])
-        if message_id > latest.get(channel_id, 0):
-            latest[channel_id] = message_id
-    return latest

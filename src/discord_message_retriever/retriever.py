@@ -673,11 +673,6 @@ def try_describe_channel(channel_id):
     return describe_channel_object(data), "ok"
 
 
-def get_channel_name(channel_id):
-    description = describe_channel(channel_id)
-    return (description.name, description.is_dm)
-
-
 def truncate_to_bytes(text, limit):
     """Trim `text` to at most `limit` UTF-8 bytes without splitting a character."""
     encoded = text.encode("utf-8")
@@ -783,7 +778,7 @@ def write_worker(filename):
                 if outfile is None:
                     ensure_parent_dir(filename)
                     # Deliberately outlives this block; closed in the finally below.
-                    outfile = logfile_module.open_log_writer(filename)
+                    outfile = logfile_module.LogWriter(filename)
                 outfile.write_line(msg_to_write)
             except Exception as exc:
                 logger.error(f"Write worker failed on {filename}, discarding output: {exc}")
