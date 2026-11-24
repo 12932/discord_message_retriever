@@ -21,7 +21,8 @@ uv sync
 attachments. Everything else works without it.
 
 ```sh
-brew install ffmpeg
+brew install ffmpeg            # macOS
+winget install Gyan.FFmpeg     # Windows
 ```
 
 The Discord token lives in a `.env` file in the project root, beside `pyproject.toml`:
@@ -31,7 +32,7 @@ DISCORD_TOKEN=your-token-here
 ```
 
 That file is gitignored, so the token is never committed, and every tool reads it - the
-retriever, top-ups, rescues and the deleter - so no command needs a prefix. It also holds
+retriever, top-ups, the differ, rescues and the deleter - so no command needs a prefix. It also holds
 the AWS key for [`--spot`](#encoding-on-an-ec2-spot-instance). A `DISCORD_TOKEN` set in
 the environment still takes precedence, for a one-off run with a different account:
 
@@ -159,8 +160,10 @@ earlier runs already fetched and skips it without spending a URL.
 
 **This cannot be done after the fact.** Discord's CDN links are signed and expire about a
 day after they are issued, so attachments have to be pulled during the run that fetched
-the messages. There is no back-fill tool, and there cannot be a useful one — but
-`discord-log-topup` takes the same flags, since it is also a live fetch.
+the messages. There is no back-fill tool: an expired link can only be renewed by
+refetching its message, one API call per message, which suits a rescue file's handful
+(see below) but not a whole log. `discord-log-topup` takes the same flags, since it is
+also a live fetch.
 
 Downloading is urgent; compressing is not. The moment the bytes are on local disk the
 clock stops, and the design follows that asymmetry in two decoupled stages:
@@ -308,9 +311,12 @@ to `attachments.rescue.jsonl` instead of being dropped. Fetch them with:
 uv run discord-attachment-rescue attachments.rescue.jsonl
 ```
 
-Run it within about a day, while the links are still valid; it needs no Discord token,
-skips anything already stored, and also accepts `attachments.failed.jsonl` as input to
-retry recorded failures directly. This matters most for `discord-log-topup`, which
+It skips anything already stored, and also accepts `attachments.failed.jsonl` to retry
+recorded failures directly. Run it within about a day and the saved links still work, so
+it needs no Discord token. After that it is still worth running: with `DISCORD_TOKEN`
+available (the `.env` is enough) it refetches each expired job's message for a freshly
+signed link. Only an attachment whose message has since been deleted, or whose channel
+you can no longer read, is gone for good. This matters most for `discord-log-topup`, which
 appends by default: the log's cursor has already moved past the fetched messages, so no
 later top-up would ever see those URLs again.
 
@@ -356,7 +362,8 @@ uv run --extra spot discord-attachment-compress --spot --spot-log "logs/discord_
 
 Measured on 757 images (591 MB): a c8a.16xlarge had them all back in **2 min 56 s for about
 4.5¢**, against about 14 minutes on a Ryzen 7 9800X3D. Per core the two are equal; the
-instance just has 64 of them. `--spot c8a.large` and friends pick another size.
+instance just has 64 of them. `--spot c8a.large` and friends pick another size, and
+`--spot-max-price` caps the hourly bid (default $1.50; you pay the market price).
 
 Nothing is uploaded from the spool. Every spooled image came from a signed CDN URL that
 stays valid for about a day, so the instance is given those URLs - found in the log you
@@ -845,4 +852,4 @@ needs no token and never touches a real guild.
 The benchmark is excluded from the default run because it is slow and machine-dependent.
 It encodes `IMG_2668.jpg` (2160x2880, iPhone 15 Pro) at the shipped settings and reports
 the time and compression ratio; on an M1 Max that is about 3.5s for 7.2x. It skips if the
-image is not present.
+image is not present; `BENCHMARK_IMAGE=path/to/photo.jpg` points it at a different one.

@@ -830,7 +830,7 @@ def main():
             "expire. Interruptible and idempotent - anything already saved is skipped."
         )
     )
-    parser.add_argument("logfile", help="A .jsonl log from discord-message-retriever")
+    parser.add_argument("logfile", help="A log from discord-message-retriever: plain .jsonl or zstd .jsonl.zst")
     add_tuning_arguments(parser)
     args = parser.parse_args()
     validate_arguments(args)
