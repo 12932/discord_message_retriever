@@ -45,13 +45,11 @@ nothing.
 
 import argparse
 import contextlib
-import functools
 import hashlib
 import io
 import itertools
 import json
 import os
-import queue
 import shutil
 import signal
 import subprocess
@@ -941,7 +939,7 @@ def download_attachment(job, outdir, settings):
         return job, STATUS_FAILED, f"{type(exc).__name__}: {exc}", None
 
 
-class DownloadPool:
+class DownloadPool(bounded.ResultPool):
     """A thread pool that spends signed URLs as the message walk produces them.
 
     The old design collected every job for a whole run and fetched them at the end. At
@@ -955,13 +953,14 @@ class DownloadPool:
 
     The executor is created lazily, on the first job actually submitted, so a run with
     the flag on and no attachments in it spawns nothing and leaves no directory behind.
-    Everything that touches the terminal, the log or the failures file happens on the
-    caller's thread in drain_results(); the completion callback does nothing but
-    bookkeeping, because loguru and alive_progress writes from pool threads would
-    garble the live bar.
+    What happens to a download once it is handed over is bounded.ResultPool's.
     """
 
+    _title = "Attachment downloads"
+    _label = "att"
+
     def __init__(self, outdir, settings, workers=None, fetch_message=None):
+        super().__init__()
         self._outdir = os.path.normpath(outdir)
         self._settings = settings
         self._workers = workers or DEFAULT_DOWNLOAD_WORKERS
@@ -971,27 +970,12 @@ class DownloadPool:
         # here on the caller's thread rather than on a pool thread.
         self._fetch_message = fetch_message
         self._refresh_attempted = set()  # (message_id, attachment_id) already given its one retry
-        self._pool = None
-        self._closed = False
         self._warned_ffmpeg = False
-        self._lock = threading.Lock()
-        self._pending = {}  # Future -> job, handed to the pool and not yet resolved
         self._unrun = []  # cancelled before starting; their URLs were never spent
         self._orphaned = []  # collected but never submitted (interrupt mid-submit)
-        self._results = queue.SimpleQueue()
-        self._failures_handle = None
-        self._failure_count = 0
-        self._bar = None
-        self._bar_advance = False
         # Loaded on first submit rather than here: a run with the flag on and no
         # attachments should pay nothing, and at archive scale this read is not free.
         self._index = None
-        self.counts = Counter()
-        self.submitted = 0
-        # Jobs the index already covered, so they never reached the pool. Counted
-        # separately because `submitted` means "handed over" and drives the pool's
-        # lifecycle, while this drives "did this run have any attachments at all".
-        self.seen = 0
 
     # -- feeding -----------------------------------------------------------------------
 
@@ -1039,13 +1023,7 @@ class DownloadPool:
             self._warned_ffmpeg = True
             logger.warning("ffmpeg not found on PATH - video attachments will be skipped")
 
-        future = self._pool.submit(download_attachment, job, self._outdir, self._settings)
-        # Registered before the callback: a job that finishes instantly invokes
-        # _on_done synchronously, and it must find itself in _pending.
-        with self._lock:
-            self._pending[future] = job
-        self.submitted += 1
-        future.add_done_callback(functools.partial(self._on_done, job))
+        self._dispatch(job, download_attachment, job, self._outdir, self._settings)
         self._warn_if_behind()
 
     def _warn_if_behind(self):
@@ -1080,36 +1058,13 @@ class DownloadPool:
             self._pool = bounded.DaemonPool(self._workers, "attachment-dl")
             logger.info(f"Downloading attachments into {self._outdir} using {self._workers} download thread(s)")
 
-    def _on_done(self, job, future):
-        """Runs on a pool thread. Bookkeeping only - no logging, no bar, no file I/O."""
+    def _unfinished(self, job, error):
+        # Never ran, or died with no outcome: the URL may be unspent, so this belongs in the
+        # rescue file rather than in a tally of things that were tried and did not work.
         with self._lock:
-            self._pending.pop(future, None)
-        if future.cancelled():
-            # Never ran: the URL is unspent, so this belongs in the rescue file rather
-            # than in a tally of things that were tried and did not work.
-            with self._lock:
-                self._unrun.append(job)
-            return
-        try:
-            self._results.put(future.result())
-        except BaseException:  # noqa: BLE001 - callbacks must never raise
-            with self._lock:
-                self._unrun.append(job)
+            self._unrun.append(job)
 
     # -- reporting ---------------------------------------------------------------------
-
-    def drain_results(self):
-        """Tally everything the pool has returned since the last call. Never blocks.
-
-        Called once per page of messages, so the counts, the failures file and the bar
-        text stay current while the walk is running rather than all arriving at the end.
-        """
-        while True:
-            try:
-                result = self._results.get_nowait()
-            except queue.Empty:
-                return
-            self._tally(result)
 
     def _tally(self, result):
         job, status, detail, record = result
@@ -1119,17 +1074,14 @@ class DownloadPool:
             return
         self.counts[status] += 1
         if status == STATUS_FAILED:
-            self._record_failure(job, detail)
+            self._record_failure(self.failures_path(), job, detail)
             logger.warning(f"Attachment {job['attachment_id']} ({job['filename']}): {detail}")
         elif record is not None and status in REF_STATUSES:
             # Appended after the bytes are committed, never before: a crash here leaves a
             # blob nobody claims, which verify can find, rather than a claim with no blob,
             # which resume would trust forever.
             self._ensure_index().append(record)
-        if self._bar is not None:
-            if self._bar_advance:
-                self._bar()
-            self._bar.text = f"att: {sum(self.counts.values()):,} fetched, {len(self._pending)} in flight"
+        self._show_progress()
 
     def _try_refresh(self, job, detail):
         """On a failed download, try once for a freshly signed URL and retry with it.
@@ -1166,72 +1118,10 @@ class DownloadPool:
             raise
         return True
 
-    def _record_failure(self, job, detail):
-        """Append one failure, flushed immediately - a multi-day run must not buffer these."""
-        path = self.failures_path()
-        self._failure_count += 1
-        try:
-            if self._failures_handle is None:
-                self._failures_handle = open(path, "a+", encoding="utf-8")  # noqa: SIM115
-            self._failures_handle.write(f"{json.dumps({**job, 'error': detail})}\n")
-            self._failures_handle.flush()
-        except OSError as exc:
-            logger.error(f"Could not write {path}: {exc}")
-
     def failures_path(self):
         return f"{self._outdir}.failed.jsonl"
 
-    @contextlib.contextmanager
-    def report_to(self, bar, advance=False):
-        """Show progress on `bar` for the duration of the block.
-
-        The message walk owns its own bar, so this writes situational text into it
-        rather than opening a second one - two live bars cannot share a terminal.
-        Detaching on the way out matters: a bar handle written to after its context has
-        closed prints into a terminal that has moved on.
-        """
-        self._bar, self._bar_advance = bar, advance
-        try:
-            yield
-        finally:
-            self._bar, self._bar_advance = None, False
-
     # -- winding down ------------------------------------------------------------------
-
-    def finish(self):
-        """Wait for everything already submitted.
-
-        Bounded, never open-ended: every download carries its own deadline (see
-        bounded.Deadline), so this is the queue's length times at most that. Usually it is
-        seconds. Opens its own bar only when there is something to wait for and no live
-        bar to report to. Lets KeyboardInterrupt out, so the caller can fall through to
-        abandon(), which does not wait on anything stuck.
-        """
-        self.drain_results()
-        with self._lock:
-            remaining = len(self._pending)
-        if not remaining:
-            return
-        if self._bar is not None:
-            self._wait_for_pending()
-            return
-        with (
-            alive_bar(total=remaining, title="Attachment downloads") as bar,
-            self.report_to(bar, advance=True),
-        ):
-            self._wait_for_pending()
-
-    def _wait_for_pending(self):
-        while True:
-            self.drain_results()
-            with self._lock:
-                if not self._pending:
-                    return
-            try:
-                result = self._results.get(timeout=0.2)
-            except queue.Empty:
-                continue
-            self._tally(result)
 
     def abandon(self):
         """Stop as fast as is safe, making certain no live URL is lost.
@@ -1283,14 +1173,7 @@ class DownloadPool:
 
     def close(self):
         """Shut the pool down and close the files it was appending to. Idempotent. Never waits."""
-        self._closed = True
-        if self._pool is not None:
-            self._pool.stop()
-            self._pool.shutdown(wait=False, cancel_futures=True)
-        if self._failures_handle is not None:
-            with contextlib.suppress(OSError):
-                self._failures_handle.close()
-            self._failures_handle = None
+        super().close()
         if self._index is not None:
             self._index.close()
         if self._failure_count:

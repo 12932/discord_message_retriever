@@ -15,6 +15,8 @@ import pytest
 
 from discord_message_retriever import attachments, bounded, emotes
 
+from .conftest import make_image_bytes
+
 
 @pytest.fixture
 def settings():
@@ -89,6 +91,57 @@ def test_emote_submit_never_blocks_either(tmp_path, monkeypatch):
     finally:
         release.set()
         pool.close()
+
+
+# --- a finished download is always tallied --------------------------------------------
+
+
+class LaggingQueue:
+    """A results queue slow to accept, holding open the gap between a job finishing and its result arriving."""
+
+    def __init__(self, inner):
+        self._inner = inner
+
+    def put(self, item):
+        time.sleep(0.3)
+        self._inner.put(item)
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+def test_finish_then_close_records_a_download_whose_result_was_slow_to_arrive(tmp_path, stub_download, settings):
+    """finish() returning early here left the bytes on disk with no index entry saying whose they were."""
+    single = job()
+    stub_download({single["url"]: make_image_bytes()})
+    outdir = str(tmp_path / "att")
+    pool = attachments.DownloadPool(outdir, settings, workers=1)
+    pool._results = LaggingQueue(pool._results)
+    try:
+        pool.submit([single])
+        pool.finish()
+    finally:
+        pool.close()
+
+    assert pool.counts[attachments.STATUS_DOWNLOADED] == 1
+    assert [record["attachment_id"] for record in attachments.iter_index(outdir)] == ["1"]
+
+
+def test_close_records_a_download_that_landed_after_the_last_drain(tmp_path, stub_download, settings):
+    """An interrupted finish() goes straight to close(), which is then the only thing left to write the index."""
+    single = job()
+    stub_download({single["url"]: make_image_bytes()})
+    outdir = str(tmp_path / "att")
+    pool = attachments.DownloadPool(outdir, settings, workers=1)
+    try:
+        pool.submit([single])
+        give_up = time.monotonic() + 5
+        while pool.unresolved_jobs() and time.monotonic() < give_up:
+            time.sleep(0.01)
+    finally:
+        pool.close()
+
+    assert [record["attachment_id"] for record in attachments.iter_index(outdir)] == ["1"]
 
 
 # --- every download has a deadline ----------------------------------------------------

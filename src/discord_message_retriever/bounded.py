@@ -2,7 +2,7 @@
 
 The rule they enforce: nothing the message walk does may wait on a download, no download
 may run without a deadline, and nothing - Ctrl-C, a normal exit - may wait on a stalled
-socket. Three pieces:
+socket. Four pieces:
 
 DaemonPool
     A minimal executor whose worker threads are daemons. concurrent.futures'
@@ -23,13 +23,23 @@ should_stop()
     Cooperative cancellation, set by DaemonPool.stop. Read from inside worker threads, so
     the download functions need no extra parameter - which keeps their signatures, and
     every test stub of them, unchanged.
+
+ResultPool
+    The result plumbing the attachment and emote pools share, so a fix to how a finished
+    download is tallied lands once for both.
 """
 
 import contextlib
+import functools
+import json
 import queue
 import threading
 import time
+from collections import Counter
 from concurrent.futures import Future
+
+from alive_progress import alive_bar
+from loguru import logger
 
 # A download gets this long regardless of size: connect, TLS, first byte, retries.
 BASE_SECONDS = 60.0
@@ -167,3 +177,152 @@ class DaemonPool:
         if wait:
             for thread in self._threads:
                 thread.join()
+
+
+class ResultPool:
+    """What becomes of a download once it is handed to a DaemonPool, written once for every pool.
+
+    A subclass decides what to submit (through _dispatch), what a result means (_tally) and
+    what to do with a job that produced none (_unfinished). Everything that touches the
+    terminal, the log or a failures file happens on the caller's thread in drain_results();
+    the completion callback does bookkeeping only, because loguru and alive_progress writes
+    from pool threads would garble the live bar.
+    """
+
+    _title = "Downloads"  # of the bar finish() opens when there is none to report into
+    _label = "dl"  # prefix of the text written into a bar the walk owns
+
+    def __init__(self):
+        self._pool = None
+        self._closed = False
+        self._lock = threading.Lock()
+        self._pending = {}  # Future -> job, handed to the pool and not yet resolved
+        self._results = queue.SimpleQueue()
+        self._failures = {}  # path -> open handle
+        self._failure_count = 0
+        self._bar = None
+        self._bar_advance = False
+        self._bar_text = True
+        self.counts = Counter()
+        # `submitted` means "handed to the pool" and drives its lifecycle; `seen` counts jobs
+        # an earlier run had already stored, which answers "did this run find anything at all".
+        self.submitted = 0
+        self.seen = 0
+
+    def _dispatch(self, job, fn, *args):
+        """Run `fn(*args)` on the pool as `job`'s download."""
+        future = self._pool.submit(fn, *args)
+        # Registered before the callback: a job that finishes instantly invokes _on_done
+        # synchronously, and it must find itself in _pending.
+        with self._lock:
+            self._pending[future] = job
+        self.submitted += 1
+        future.add_done_callback(functools.partial(self._on_done, job))
+
+    def _on_done(self, job, future):
+        """Runs on a pool thread. Bookkeeping only - no logging, no bar, no file I/O.
+
+        The job leaves _pending last. An empty _pending is how finish() knows every result
+        is already queued; leaving first would let it return with one still on its way.
+        """
+        try:
+            error = None if future.cancelled() else future.exception()
+            if future.cancelled() or error is not None:
+                self._unfinished(job, error)
+            else:
+                self._results.put(future.result())
+        finally:
+            with self._lock:
+                self._pending.pop(future, None)
+
+    def _unfinished(self, job, error):
+        """`job` was cancelled before it ran (`error` is None) or raised `error`. Runs on a pool thread."""
+
+    def drain_results(self):
+        """Tally everything the pool has returned since the last call. Never blocks.
+
+        Called once per page of messages, so the counts, the failures file and the bar
+        text stay current while the walk is running rather than all arriving at the end.
+        """
+        while True:
+            try:
+                result = self._results.get_nowait()
+            except queue.Empty:
+                return
+            self._tally(result)
+
+    def _record_failure(self, path, job, detail):
+        """Append one failure to `path`, flushed immediately - a multi-day run must not buffer these."""
+        self._failure_count += 1
+        try:
+            if path not in self._failures:
+                self._failures[path] = open(path, "a+", encoding="utf-8")  # noqa: SIM115 - closed in close()
+            self._failures[path].write(f"{json.dumps({**job, 'error': detail})}\n")
+            self._failures[path].flush()
+        except OSError as exc:
+            logger.error(f"Could not write {path}: {exc}")
+
+    def _show_progress(self):
+        if self._bar is not None:
+            if self._bar_advance:
+                self._bar()
+            if self._bar_text:
+                self._bar.text = f"{self._label}: {sum(self.counts.values()):,} fetched, {len(self._pending)} in flight"
+
+    @contextlib.contextmanager
+    def report_to(self, bar, advance=False, text=True):
+        """Show progress on `bar` for the duration of the block.
+
+        The message walk owns its own bar, so this writes situational text into it
+        rather than opening a second one - two live bars cannot share a terminal.
+        alive_progress offers one text slot per bar, so when two pools share a walk only
+        one may pass `text`. Detaching on the way out matters: a bar handle written to
+        after its context has closed prints into a terminal that has moved on.
+        """
+        self._bar, self._bar_advance, self._bar_text = bar, advance, text
+        try:
+            yield
+        finally:
+            self._bar, self._bar_advance, self._bar_text = None, False, True
+
+    def finish(self):
+        """Wait for everything already submitted.
+
+        Bounded, never open-ended: every download carries its own Deadline, so this is the
+        queue's length times at most that. Usually it is seconds. Opens its own bar only
+        when there is something to wait for and no live bar to report to. Lets
+        KeyboardInterrupt out, so the caller can fall through to whatever does not wait.
+        """
+        self.drain_results()
+        with self._lock:
+            remaining = len(self._pending)
+        if self._bar is not None or not remaining:
+            self._wait_for_pending()
+            return
+        with alive_bar(total=remaining, title=self._title) as bar, self.report_to(bar, advance=True):
+            self._wait_for_pending()
+
+    def _wait_for_pending(self):
+        while True:
+            self.drain_results()
+            with self._lock:
+                # Both, because a job can leave _pending between the drain and this check.
+                if not self._pending and self._results.empty():
+                    return
+            try:
+                result = self._results.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            self._tally(result)
+
+    def close(self):
+        """Tally what has landed, shut the pool down and close the failures files. Idempotent. Never waits."""
+        self._closed = True
+        self.drain_results()
+        if self._pool is not None:
+            self._pool.stop()
+            self._pool.shutdown(wait=False, cancel_futures=True)
+        for handle in self._failures.values():
+            with contextlib.suppress(OSError):
+                handle.close()
+        self._failures = {}

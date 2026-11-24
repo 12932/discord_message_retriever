@@ -30,16 +30,11 @@ either disk or CDN:
 
 import argparse
 import contextlib
-import functools
-import json
 import os
-import queue
 import re
 import sys
-import threading
 import time
 import unicodedata
-from collections import Counter
 from dataclasses import dataclass
 
 import httpx
@@ -496,22 +491,22 @@ class AssetDirectory:
 # --- the pool ---------------------------------------------------------------------------
 
 
-class EmotePool:
+class EmotePool(bounded.ResultPool):
     """A thread pool that fetches emotes and stickers as the walk produces them.
 
-    Structurally DownloadPool with the urgency removed. What stays is the discipline that
-    makes a background pool safe: the executor is created lazily so a run that meets no
-    emotes spawns nothing, and everything touching the terminal, the log or the failures
-    file happens on the caller's thread in drain_results() - the completion callback does
-    bookkeeping only, because loguru and alive_progress writes from pool threads garble
-    the live bar.
+    DownloadPool with the urgency removed, on the same bounded.ResultPool. The executor is
+    still created lazily, so a run that meets no emotes spawns nothing.
 
     What goes is abandon(), the rescue file and the orphan bookkeeping. Those exist in
     attachments.py because a lost signed URL is unrecoverable. These URLs never expire,
     so an interrupt drops the tail and the next run picks it up.
     """
 
+    _title = "Emote downloads"
+    _label = "emo"
+
     def __init__(self, emote_dir, sticker_dir, settings, workers=None):
+        super().__init__()
         self._dirs = {
             "emote": os.path.normpath(emote_dir),
             "sticker": os.path.normpath(sticker_dir),
@@ -519,29 +514,13 @@ class EmotePool:
         self._scans = {kind: AssetDirectory(path) for kind, path in self._dirs.items()}
         self._settings = settings
         self._workers = workers or DEFAULT_EMOTE_WORKERS
-        self._pool = None
         self._client = None
-        self._closed = False
-        self._lock = threading.Lock()
-        self._pending = {}  # Future -> job, handed to the pool and not yet resolved
-        self._results = queue.SimpleQueue()
-        self._failures = {}  # path -> open handle
-        self._failure_count = 0
-        self._bar = None
-        self._bar_advance = False
-        self._bar_text = True
         # (kind, id) -> job, for everything this run has already decided about. A plain
         # dict rather than the array+bisect of AttachmentIndex: that exists because
         # attachment ids run to the millions, where 22 MB beats 500. Here the population
         # is a few thousand, so O(1) on the hottest path in the module beats O(log n).
         self._seen = {}
-        self.counts = Counter()
-        self.submitted = 0
-        # Distinct assets an earlier run already stored, and occurrences of an id this
-        # run had already handled. Kept apart because `submitted` drives the pool's
-        # lifecycle while these two answer "did this run find anything at all".
-        self.seen = 0
-        self.repeats = 0
+        self.repeats = 0  # occurrences of an id this run had already handled
 
     # -- feeding -----------------------------------------------------------------------
 
@@ -590,13 +569,7 @@ class EmotePool:
             return
 
         self._ensure_pool()
-        future = self._pool.submit(download_asset, job, self._dirs[job["kind"]], self._settings, self._client)
-        # Registered before the callback: a job that finishes instantly invokes _on_done
-        # synchronously, and it must find itself in _pending.
-        with self._lock:
-            self._pending[future] = job
-        self.submitted += 1
-        future.add_done_callback(functools.partial(self._on_done, job))
+        self._dispatch(job, download_asset, job, self._dirs[job["kind"]], self._settings, self._client)
 
     def _ensure_pool(self):
         if self._pool is None:
@@ -617,130 +590,38 @@ class EmotePool:
                 f"{self._dirs['sticker']} using {self._workers} download thread(s)"
             )
 
-    def _on_done(self, job, future):
-        """Runs on a pool thread. Bookkeeping only - no logging, no bar, no file I/O."""
-        with self._lock:
-            self._pending.pop(future, None)
-        if future.cancelled():
-            return
-        try:
-            self._results.put(future.result())
-        except BaseException as exc:  # noqa: BLE001 - callbacks must never raise
-            # download_asset catches Exception itself, so reaching here is pathological.
-            # It still goes to the tally rather than being dropped: a job that vanished
-            # silently would leave the counts not adding up to what was submitted.
-            self._results.put((job, STATUS_FAILED, f"{type(exc).__name__}: {exc}", None))
+    def _unfinished(self, job, error):
+        # A cancelled job is simply dropped: the next run fetches it. download_asset catches
+        # Exception itself, so an error here is pathological, but it still goes to the tally:
+        # a job that vanished silently would leave the counts short of what was submitted.
+        if error is not None:
+            self._results.put((job, STATUS_FAILED, f"{type(error).__name__}: {error}", None))
 
     # -- reporting ---------------------------------------------------------------------
-
-    def drain_results(self):
-        """Tally everything the pool has returned since the last call. Never blocks."""
-        while True:
-            try:
-                result = self._results.get_nowait()
-            except queue.Empty:
-                return
-            self._tally(result)
 
     def _tally(self, result):
         job, status, detail, _path = result
         self.counts[status] += 1
         if status == STATUS_FAILED:
-            self._record_failure(job, detail)
+            self._record_failure(self.failures_path(job["kind"]), job, detail)
             logger.warning(f"{job['kind']} {job['name']} ({job['asset_id']}): {detail}")
         elif status == STATUS_UNKNOWN_FORMAT:
-            self._record_failure(job, detail)
+            self._record_failure(self.failures_path(job["kind"]), job, detail)
             logger.warning(f"Sticker {job['name']} ({job['asset_id']}) has unknown {detail}; not guessing a URL for it")
-        if self._bar is not None:
-            if self._bar_advance:
-                self._bar()
-            if self._bar_text:
-                self._bar.text = f"emo: {sum(self.counts.values()):,} fetched, {len(self._pending)} in flight"
-
-    def _record_failure(self, job, detail):
-        """Append one failure, flushed immediately, to the file for its kind."""
-        path = self.failures_path(job["kind"])
-        self._failure_count += 1
-        try:
-            if path not in self._failures:
-                self._failures[path] = open(path, "a+", encoding="utf-8")  # noqa: SIM115
-            self._failures[path].write(f"{json.dumps({**job, 'error': detail})}\n")
-            self._failures[path].flush()
-        except OSError as exc:
-            logger.error(f"Could not write {path}: {exc}")
+        self._show_progress()
 
     def failures_path(self, kind):
         return f"{self._dirs[kind]}.failed.jsonl"
 
-    @contextlib.contextmanager
-    def report_to(self, bar, advance=False, text=True):
-        """Show progress on `bar` for the duration of the block.
-
-        `text` is what lets this share a walk with the attachment pool: alive_progress
-        offers one text slot per bar, so when both pools are running only one may write
-        it, and the attachment pool wins because it is the one racing a clock.
-        """
-        self._bar, self._bar_advance, self._bar_text = bar, advance, text
-        try:
-            yield
-        finally:
-            self._bar, self._bar_advance, self._bar_text = None, False, True
-
     # -- winding down ------------------------------------------------------------------
 
-    def finish(self):
-        """Wait for everything already submitted.
-
-        Bounded by each download's own deadline, never open-ended; usually seconds.
-        Opens its own bar only when there is something to wait for and no live bar to
-        report into.
-        """
-        self.drain_results()
-        with self._lock:
-            remaining = len(self._pending)
-        if not remaining:
-            return
-        if self._bar is not None:
-            self._wait_for_pending()
-            return
-        with (
-            alive_bar(total=remaining, title="Emote downloads") as bar,
-            self.report_to(bar, advance=True),
-        ):
-            self._wait_for_pending()
-
-    def _wait_for_pending(self):
-        while True:
-            self.drain_results()
-            with self._lock:
-                if not self._pending:
-                    return
-            try:
-                result = self._results.get(timeout=0.2)
-            except queue.Empty:
-                continue
-            self._tally(result)
-
     def close(self):
-        """Shut the pool down and close what it was appending to. Idempotent.
-
-        Drains first, which DownloadPool.close can skip only because abandon() has always
-        drained before it. Here there is no abandon(), so anything that landed while the
-        caller was winding down would otherwise go untallied.
-        """
-        self._closed = True
-        self.drain_results()
-        if self._pool is not None:
-            self._pool.stop()
-            self._pool.shutdown(wait=False, cancel_futures=True)
+        """Shut the pool down and close what it was appending to. Idempotent."""
+        super().close()
         if self._client is not None:
             with contextlib.suppress(Exception):
                 self._client.close()
             self._client = None
-        for handle in self._failures.values():
-            with contextlib.suppress(OSError):
-                handle.close()
-        self._failures = {}
         if self._failure_count:
             logger.error(f"{self._failure_count} emote/sticker download(s) failed")
 
