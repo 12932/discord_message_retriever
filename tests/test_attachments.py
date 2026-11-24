@@ -842,6 +842,16 @@ def _spool(payloads, outdir):
         spool_for(payload, outdir).write_bytes(payload)
 
 
+def _compressed(counts):
+    """How many spool entries ended up encoded.
+
+    Either status means the AVIF is in the store. A worker that outlives its pool by a
+    moment can finish an encode whose result never gets back, so the retry finds the job
+    already done and reports it as existing rather than as its own work.
+    """
+    return counts[attachments.STATUS_OK] + counts[attachments.STATUS_EXISTS]
+
+
 def _killed_on_the_marked_image(args):
     """A compress worker the OOM killer takes, every time it tries to encode one image."""
     spool_file, outdir, _settings, crashed = (*args, None)[:4]
@@ -876,7 +886,7 @@ def test_an_image_that_kills_its_worker_is_kept_and_the_rest_are_compressed(tmp_
 
     counts = attachments.run_compress_phase(str(outdir), settings)
 
-    assert counts == {attachments.STATUS_OK: 6, attachments.STATUS_ORIGINAL: 1}
+    assert (_compressed(counts), counts[attachments.STATUS_ORIGINAL], sum(counts.values())) == (6, 1, 7)
     assert blob_for(poison, outdir, ".png").read_bytes() == poison, "the culprit is kept exactly as it arrived"
     assert all(blob_for(payload, outdir).exists() for payload in payloads if payload is not poison)
     assert attachments.spooled_files(str(outdir)) == [], "and the spool still empties"
@@ -893,7 +903,7 @@ def test_an_image_whose_worker_died_only_once_is_compressed_on_the_retry(tmp_pat
 
     counts = attachments.run_compress_phase(str(outdir), settings)
 
-    assert counts == {attachments.STATUS_OK: 5}
+    assert (_compressed(counts), sum(counts.values())) == (5, 5)
     assert all(blob_for(payload, outdir).exists() for payload in payloads)
     assert attachments.spooled_files(str(outdir)) == []
 
