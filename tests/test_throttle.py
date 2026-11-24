@@ -200,9 +200,9 @@ def test_a_huge_server_wait_cannot_park_the_route(status, headers):
 
 @pytest.mark.parametrize(
     "not_ours",
-    [{"x-ratelimit-global": "true"}, {"x-ratelimit-scope": "global"}, {"x-ratelimit-scope": "shared"}],
+    [{"x-ratelimit-global": "true"}, {"x-ratelimit-scope": "global"}],
 )
-def test_a_global_or_shared_429_is_waited_out_once_and_teaches_nothing(not_ours):
+def test_a_global_429_is_waited_out_once_and_teaches_nothing(not_ours):
     """It is not this route's bucket, so it must not slow every later page of the walk."""
     t, ft = make()
     t.observe(MESSAGES, 429, {"retry-after": "45", **not_ours})

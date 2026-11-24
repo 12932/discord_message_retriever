@@ -19,8 +19,9 @@ This is the proactive half. It spaces requests per route and tunes that spacing 
     "converge, then keep probing back into 429s" into "converge once and hold": on the search
     endpoint, which always sends a retry-after, it means a single teaching 429 and then none.
   - **Only this route's own limit teaches it, and not for ever.** A 429 for the global limit
-    or a shared one says nothing about this route's bucket, so it is waited out once and
-    changes nothing. And a retry-after is one sample: after FLOOR_TTL without a 429 the route
+    says nothing about this route's bucket, so it is waited out once and changes nothing.
+    A `shared` (per-resource) one still teaches: whether search's limit is reported that
+    way is not known, and learning from search is the point. And a retry-after is one sample: after FLOOR_TTL without a 429 the route
     forgets what it learned, so a stray one cannot slow the rest of a multi-hour walk. A
     limit that is real just teaches it again, at one 429 per FLOOR_TTL.
 
@@ -137,8 +138,8 @@ class AdaptiveThrottle:
 
         if status_code == 429:
             server = min(retry_after_seconds(headers), MAX_DELAY)
-            # A global or shared limit is not this route's bucket: wait it out, learn nothing.
-            if not headers.get("x-ratelimit-global") and headers.get("x-ratelimit-scope") not in ("global", "shared"):
+            # The global limit is not this route's bucket: wait it out, learn nothing.
+            if not headers.get("x-ratelimit-global") and headers.get("x-ratelimit-scope") != "global":
                 self._streak[route] = 0
                 self._taught[route] = now
                 # Discord's own retry-after is roughly the bucket's window, so a spacing below
