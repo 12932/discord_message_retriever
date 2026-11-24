@@ -243,6 +243,16 @@ def test_a_floor_expires_once_the_route_has_run_clean_for_long_enough():
     assert t.spacing(SEARCH) == 4.0, "a limit that is real simply teaches it again"
 
 
+def test_a_minimum_spacing_holds_from_the_first_request_with_nothing_observed():
+    """The deleter's floor: paced from the send, so a request that got no response counts."""
+    ft = FakeTime()
+    t = throttle.AdaptiveThrottle(clock=ft.clock, sleep=ft.sleep, min_delay=2.5)
+    t.wait(MESSAGES)
+    t.wait(MESSAGES)
+    assert ft.slept == [2.5]
+    assert t.spacing(MESSAGES) == 2.5
+
+
 def test_a_fresh_429_restarts_the_expiry():
     t, ft = make()
     t.observe(SEARCH, 429, {"retry-after": "4"})

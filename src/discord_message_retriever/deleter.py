@@ -37,20 +37,16 @@ from discord_message_retriever.retriever import (
     request_headers,
     retry_delay,
 )
+from discord_message_retriever.throttle import AdaptiveThrottle
 
 # Deleting is far more aggressively rate limited than reading, and a burst of DELETEs
 # from a user token is exactly the pattern that gets an account flagged. Slow by default;
 # the whole job is unattended anyway. 1.0s was measurably too fast - it drew a 429 on
 # most requests against older messages, which have their own much stricter bucket.
 DEFAULT_DELAY = 2.5
-
-# When Discord pushes back, back off globally rather than only retrying the one message:
-# a 429 means the bucket is empty, and the next message will hit it too.
-THROTTLE_GROWTH = 1.5
-MAX_DELAY = 30.0
-# Successes needed before easing back toward the requested pace.
-RECOVERY_STREAK = 20
-THROTTLE_DECAY = 0.9
+# Every DELETE paces as one route, whatever its channel: the gap that matters is the one
+# between deletions, not between deletions in the same channel.
+PACED_ROUTE = f"{DISCORD_API_ENDPOINT}/channels/{{id}}/messages/{{id}}"
 
 STATUS_DELETED = "deleted"
 STATUS_ALREADY_GONE = "already-gone"
@@ -58,8 +54,8 @@ STATUS_NO_ACCESS = "no-access"
 STATUS_FAILED = "failed"
 
 
-def delete_message(channel_id, message_id):
-    """Delete one message. Returns (status, detail, rate_limit_hits).
+def delete_message(channel_id, message_id, pace):
+    """Delete one message. Returns (status, detail).
 
     A 404 means the message is already gone, which is the desired end state rather than
     an error - that is what makes a re-run safe and idempotent. A 403 is a per-message
@@ -67,14 +63,15 @@ def delete_message(channel_id, message_id):
     because the token itself was rejected - grinding through thousands of paced requests
     with a dead token would delete nothing and then report success.
 
-    The 429 count comes back so the caller can slow the whole run down. Retrying just
-    this message is not enough: an empty bucket will still be empty for the next one.
+    `pace` is the run's AdaptiveThrottle. Every attempt waits its turn on it and reports
+    back, so a 429 slows the whole run down and not just this message's retry: an empty
+    bucket will still be empty for the next one.
     """
     url = f"{DISCORD_API_ENDPOINT}/channels/{channel_id}/messages/{message_id}"
     last_error = None
-    rate_limit_hits = 0
 
     for attempt in range(1, MAX_ATTEMPTS + 1):
+        pace.wait(PACED_ROUTE)
         try:
             # DELETE, unlike the read path's GET, carries an Origin - the Fetch spec omits it
             # only for GET and HEAD, so a browser deleting a message always sends one.
@@ -83,20 +80,19 @@ def delete_message(channel_id, message_id):
             last_error = f"transport error ({exc})"
             delay = backoff_delay(attempt)
         else:
+            pace.observe(PACED_ROUTE, response.status_code, response.headers)
             if response.status_code == 404:
-                return STATUS_ALREADY_GONE, "", rate_limit_hits
+                return STATUS_ALREADY_GONE, ""
             if response.status_code == 401:
                 raise DiscordAccessError(f"HTTP 401 for {url}: token rejected")
             if response.status_code == 403:
-                return STATUS_NO_ACCESS, "HTTP 403", rate_limit_hits
+                return STATUS_NO_ACCESS, "HTTP 403"
             if not is_retryable_status(response.status_code):
                 # Not httpx's is_error; see the same comment in retriever.request_api_data.
                 if response.status_code >= 400:
                     detail = f"HTTP {response.status_code}: {response.text[:120]}"
-                    return STATUS_FAILED, detail, rate_limit_hits
-                return STATUS_DELETED, "", rate_limit_hits
-            if response.status_code == 429:
-                rate_limit_hits += 1
+                    return STATUS_FAILED, detail
+                return STATUS_DELETED, ""
             last_error = f"HTTP {response.status_code}"
             delay = retry_delay(response, attempt)
 
@@ -104,7 +100,7 @@ def delete_message(channel_id, message_id):
             break
         time.sleep(delay)
 
-    return STATUS_FAILED, f"gave up after {MAX_ATTEMPTS} attempts: {last_error}", rate_limit_hits
+    return STATUS_FAILED, f"gave up after {MAX_ATTEMPTS} attempts: {last_error}"
 
 
 def targets_from_log(messages, user_ids):
@@ -212,13 +208,11 @@ def run_deletion(targets, delay, manifest_path):
 
     Paces itself: the requested delay is a floor, not a promise. Every 429 widens the gap
     between requests, and a long clean streak narrows it again, so the run settles near
-    whatever rate Discord is actually willing to accept.
+    whatever rate Discord is actually willing to accept - see throttle.AdaptiveThrottle.
     """
     counts = Counter()
     aborted = None
-    base_delay = delay
-    current_delay = delay
-    streak = 0
+    pace = AdaptiveThrottle(min_delay=delay)
 
     logger.info(f"Deleting {len(targets):,} message(s), {delay:.2f}s apart to start - this is not reversible")
 
@@ -231,7 +225,7 @@ def run_deletion(targets, delay, manifest_path):
         ):
             for index, message in enumerate(targets):
                 try:
-                    status, detail, throttled = delete_message(message["channel_id"], message["id"])
+                    status, detail = delete_message(message["channel_id"], message["id"], pace)
                 except DiscordAccessError as exc:
                     aborted = str(exc)
                     logger.error(f"Token rejected ({exc}); stopping with {len(targets) - index:,} message(s) unattempted")
@@ -251,28 +245,11 @@ def run_deletion(targets, delay, manifest_path):
                 manifest.write(f"{json.dumps(record)}\n")
                 manifest.flush()
 
-                if throttled:
-                    streak = 0
-                    widened = min(current_delay * THROTTLE_GROWTH**throttled, MAX_DELAY)
-                    if widened > current_delay:
-                        logger.info(f"Rate limited - slowing to {widened:.1f}s between deletions")
-                    current_delay = widened
-                else:
-                    streak += 1
-                    if streak >= RECOVERY_STREAK and current_delay > base_delay:
-                        current_delay = max(base_delay, current_delay * THROTTLE_DECAY)
-                        streak = 0
-
                 if status == STATUS_FAILED:
                     logger.warning(f"Message {message['id']}: {detail}")
                 elif status == STATUS_NO_ACCESS:
                     logger.warning(f"No permission to delete {message['id']} in {message['channel_id']}")
                 bar()
-
-                # Pace every request except the last, so a single deletion is not
-                # followed by a pointless wait.
-                if current_delay and index + 1 < len(targets):
-                    time.sleep(current_delay)
     except KeyboardInterrupt:
         done = sum(counts.values())
         logger.warning(

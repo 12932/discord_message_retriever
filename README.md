@@ -805,7 +805,9 @@ manifest (`deleted_<user ids>.jsonl`, or `--manifest`) as it happens, and a re-r
 what is already settled there without touching the API — so `--confirm` picks up exactly
 where it stopped. And it paces itself: `--delay` (default 2.5s) is a floor, widened
 automatically whenever Discord rate-limits a delete and eased back after a clean streak,
-because a burst of deletes from a user token is exactly what gets an account flagged.
+because a burst of deletes from a user token is exactly what gets an account flagged. It is
+the [same pacing](#staying-under-the-rate-limits) the reads use, held to `--delay` at its
+fastest, and a retry waits its turn like any other delete.
 `--restart` ignores the manifest and re-checks every message from the beginning.
 
 Exits non-zero unless every targeted message is gone — a failure, a channel you lack

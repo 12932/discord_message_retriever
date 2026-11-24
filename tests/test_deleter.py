@@ -1,14 +1,17 @@
 """Deleting a user's messages: selection, safety gating, and per-message outcomes."""
 
+import functools
+import itertools
 import json
 import sys
 
 import httpx
 import pytest
 
-from discord_message_retriever import deleter, retriever
+from discord_message_retriever import deleter, throttle
 
 from .conftest import message
+from .test_throttle import FakeTime
 
 
 def write_log(tmp_path, messages, name="log.jsonl"):
@@ -32,6 +35,10 @@ MIXED = [
     by("333", 1003),
     by("222", 1004, channel_id="200"),
 ]
+
+
+def delete_one():
+    return deleter.delete_message("100", "1000", deleter.AdaptiveThrottle())
 
 
 def run_main(monkeypatch, argv):
@@ -85,9 +92,9 @@ def test_without_confirm_nothing_is_deleted(tmp_path, monkeypatch, capsys):
 
     called = []
 
-    def record(channel_id, message_id):
+    def record(channel_id, message_id, pace):
         called.append(message_id)
-        return deleter.STATUS_DELETED, "", 0
+        return deleter.STATUS_DELETED, ""
 
     monkeypatch.setattr(deleter, "delete_message", record)
     # No token is set either: a dry run must not even need credentials.
@@ -121,13 +128,13 @@ def test_preview_of_nothing_says_so():
 
 def test_a_successful_delete_is_reported(mock_api):
     mock_api(lambda request: httpx.Response(204))
-    assert deleter.delete_message("100", "1000") == (deleter.STATUS_DELETED, "", 0)
+    assert delete_one() == (deleter.STATUS_DELETED, "")
 
 
 def test_an_already_deleted_message_is_not_an_error(mock_api):
     """404 is the desired end state, which is what makes re-running safe."""
     mock_api(lambda request: httpx.Response(404))
-    status, _, _ = deleter.delete_message("100", "1000")
+    status, _ = delete_one()
     assert status == deleter.STATUS_ALREADY_GONE
 
 
@@ -181,7 +188,7 @@ def test_missing_permission_is_reported_not_retried(mock_api):
         return httpx.Response(403)
 
     mock_api(handler)
-    status, detail, _ = deleter.delete_message("100", "1000")
+    status, detail = delete_one()
 
     assert status == deleter.STATUS_NO_ACCESS
     assert "403" in detail
@@ -198,7 +205,7 @@ def test_rate_limits_are_retried(mock_api):
         return httpx.Response(204)
 
     mock_api(handler)
-    status, _, _ = deleter.delete_message("100", "1000")
+    status, _ = delete_one()
 
     assert status == deleter.STATUS_DELETED
     assert len(calls) == 3
@@ -206,7 +213,7 @@ def test_rate_limits_are_retried(mock_api):
 
 def test_a_persistent_failure_gives_up_and_says_so(mock_api):
     mock_api(lambda request: httpx.Response(500))
-    status, detail, _ = deleter.delete_message("100", "1000")
+    status, detail = delete_one()
     assert status == deleter.STATUS_FAILED
     assert "gave up" in detail
 
@@ -219,7 +226,7 @@ def test_delete_uses_the_delete_verb_on_the_right_url(mock_api):
         return httpx.Response(204)
 
     mock_api(handler)
-    deleter.delete_message("100", "1000")
+    delete_one()
 
     method, url = seen[0]
     assert method == "DELETE"
@@ -416,43 +423,63 @@ def test_already_done_on_a_missing_manifest_is_empty(tmp_path):
 # --- pacing ---------------------------------------------------------------------------
 
 
-def test_the_run_slows_itself_when_rate_limited(tmp_path, mock_api, monkeypatch):
-    """A 429 means the bucket is empty, so the next message needs more room too."""
-    slept = []
-    monkeypatch.setattr(deleter.time, "sleep", lambda s: slept.append(s))
-
-    calls = []
+def paced_run(tmp_path, mock_api, fake_time, respond, delay, count):
+    """Delete `count` messages and return the fake-clock gap before each request after the first."""
+    sent = []
 
     def handler(request):
-        calls.append(1)
-        # Rate limit the first message, then behave.
-        if len(calls) <= 2:
-            return httpx.Response(429, headers={"retry-after": "0"})
-        return httpx.Response(204)
+        sent.append(fake_time.now)
+        return respond(len(sent))
 
     mock_api(handler)
-    targets = deleter.targets_from_log(MIXED, ["111", "222"])
-    deleter.run_deletion(targets, delay=1.0, manifest_path=str(tmp_path / "m.jsonl"))
-
-    paced = [s for s in slept if s >= 1.0]
-    assert paced, "should have paced between messages"
-    assert max(paced) > 1.0, "the gap must widen after a 429, not stay at the requested floor"
-    assert max(paced) <= deleter.MAX_DELAY
+    targets = [by("111", 1000 + n) for n in range(count)]
+    deleter.run_deletion(targets, delay=delay, manifest_path=str(tmp_path / "m.jsonl"))
+    return [later - earlier for earlier, later in itertools.pairwise(sent)]
 
 
-def test_pacing_is_capped(tmp_path, mock_api, monkeypatch):
-    slept = []
-    monkeypatch.setattr(deleter.time, "sleep", lambda s: slept.append(s))
-    mock_api(lambda request: httpx.Response(429, headers={"retry-after": "0"}))
+def limit_the_first(n):
+    return httpx.Response(429 if n == 1 else 204)
 
-    targets = deleter.targets_from_log(MIXED, ["111", "222"])
-    deleter.run_deletion(targets, delay=5.0, manifest_path=str(tmp_path / "m.jsonl"))
 
-    assert max(slept) <= deleter.MAX_DELAY
+def test_deletes_are_never_closer_together_than_the_delay(tmp_path, mock_api, fake_time):
+    """Whatever comes back - nothing at all, a 5xx, a 429 asking for no wait - the next
+    DELETE, a retry included, is at least --delay after the last. A burst is what gets an
+    account flagged, and the retries here all back off by zero."""
+
+    def respond(n):
+        if n == 2:
+            raise httpx.ConnectError("boom")
+        return httpx.Response({3: 500, 5: 429, 6: 403, 7: 404}.get(n, 204), headers={"retry-after": "0"})
+
+    gaps = paced_run(tmp_path, mock_api, fake_time, respond, delay=2.5, count=8)
+
+    assert len(gaps) == 10, "8 messages and 3 retries"
+    assert min(gaps) == 2.5
+
+
+@pytest.mark.parametrize("delay", [1.0, 0])
+def test_the_run_slows_itself_when_rate_limited_then_eases_back(tmp_path, mock_api, fake_time, delay):
+    """A 429 means the bucket is empty, so the next message needs more room too. --delay 0
+    used to multiply its way to no widening at all."""
+    gaps = paced_run(tmp_path, mock_api, fake_time, limit_the_first, delay=delay, count=throttle.RECOVERY * 20)
+
+    widened = max(delay * throttle.GROWTH, throttle.MIN_STEP)
+    assert gaps[0] == widened, "the retry and every later message wait out the wider gap"
+    assert gaps[throttle.RECOVERY - 1] == widened, "and it holds until a clean streak"
+    assert gaps[-1] == delay, "then eases all the way back"
+    assert min(gaps) == delay, "but never below the requested floor"
+
+
+def test_a_delay_above_the_throttles_own_cap_is_still_the_floor(tmp_path, mock_api, fake_time):
+    gaps = paced_run(tmp_path, mock_api, fake_time, limit_the_first, delay=90.0, count=3)
+    assert gaps == [90.0, 90.0, 90.0]
 
 
 @pytest.fixture(autouse=True)
-def _no_sleeping(monkeypatch):
-    """Keep the pacing logic exercised without the suite actually waiting."""
-    monkeypatch.setattr(deleter.time, "sleep", lambda seconds: None)
-    monkeypatch.setattr(retriever.time, "sleep", lambda seconds: None)
+def fake_time(monkeypatch):
+    """One fake clock under both the pacing and the retry sleeps, so the suite never
+    actually waits and the gap between requests can be read off exactly."""
+    ft = FakeTime()
+    monkeypatch.setattr(deleter, "AdaptiveThrottle", functools.partial(throttle.AdaptiveThrottle, clock=ft.clock, sleep=ft.sleep))
+    monkeypatch.setattr(deleter.time, "sleep", ft.sleep)
+    return ft

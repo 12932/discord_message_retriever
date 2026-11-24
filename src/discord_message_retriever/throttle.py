@@ -105,13 +105,15 @@ class AdaptiveThrottle:
 
     `clock` and `sleep` are injectable so the schedule can be driven by a fake clock in a
     test without wall-clock waits; production uses monotonic time, which cannot jump
-    backwards the way wall-clock can.
+    backwards the way wall-clock can. `min_delay` is a spacing no route is ever paced
+    faster than, whatever it learns - for the deleter, whose requests must never burst.
     """
 
-    def __init__(self, clock=time.monotonic, sleep=time.sleep):
+    def __init__(self, clock=time.monotonic, sleep=time.sleep, min_delay=0.0):
         self._clock = clock
         self._sleep = sleep
-        self._delay = defaultdict(float)  # route -> steady-state seconds between requests
+        self._min = min_delay
+        self._delay = defaultdict(lambda: min_delay)  # route -> steady-state seconds between requests
         self._next_ok = defaultdict(float)  # route -> clock() time the next request may go
         self._streak = defaultdict(int)  # route -> consecutive clean responses
         self._floor = defaultdict(float)  # route -> largest retry-after seen; decay stops here
@@ -124,6 +126,8 @@ class AdaptiveThrottle:
         due = self._next_ok[route] - self._clock()
         if due > 0:
             self._sleep(due)
+        # Spaced from the send, so a request that draws no response at all is still paced.
+        self._next_ok[route] = self._clock() + self._delay[route]
 
     def observe(self, url, status_code, headers=None):
         """Record the outcome and schedule when this route may next be hit."""
@@ -144,7 +148,7 @@ class AdaptiveThrottle:
                 self._floor[route] = max(self._floor[route], server)
                 # At least double, never below Discord's own ask or the learned floor.
                 widened = max(self._delay[route] * GROWTH, MIN_STEP, self._floor[route])
-                self._delay[route] = min(widened, MAX_DELAY)
+                self._delay[route] = max(min(widened, MAX_DELAY), self._min)
                 self._announce(route)
             self._next_ok[route] = now + max(server, self._delay[route])
             return
@@ -162,7 +166,7 @@ class AdaptiveThrottle:
         if refill is not None:
             self._next_ok[route] = max(self._next_ok[route], now + min(refill, MAX_DELAY))
 
-        if self._delay[route] > 0:
+        if self._delay[route] > self._min:
             self._streak[route] += 1
             if self._streak[route] >= RECOVERY:
                 self._streak[route] = 0
@@ -171,7 +175,9 @@ class AdaptiveThrottle:
                 eased = max(self._delay[route] * DECAY, self._floor[route])
                 # With no floor (no retry-after ever seen), a spacing below half a step is
                 # close enough to unthrottled; drop it to zero so the route stops paying.
-                self._delay[route] = 0.0 if (not self._floor[route] and eased < MIN_STEP / 2) else eased
+                if not self._floor[route] and eased < MIN_STEP / 2:
+                    eased = 0.0
+                self._delay[route] = max(eased, self._min)
 
     def spacing(self, url):
         """The current steady-state spacing for `url`'s route, in seconds. For tests."""
