@@ -59,6 +59,13 @@ def test_retry_after_prefers_retry_after_then_reset_after():
     assert throttle.retry_after_seconds({"retry-after": "garbage"}) == 0.0
 
 
+@pytest.mark.parametrize("value", ["-1", "nan", "-inf"])
+def test_a_wait_that_is_not_a_duration_is_ignored(value):
+    """time.sleep raises on a negative or NaN, so these must never reach it."""
+    assert throttle.retry_after_seconds({"retry-after": value}) == 0.0
+    assert throttle.bucket_exhausted_for({"x-ratelimit-remaining": "0", "x-ratelimit-reset-after": value}) is None
+
+
 def test_bucket_exhausted_only_fires_when_remaining_is_zero():
     assert throttle.bucket_exhausted_for({"x-ratelimit-remaining": "0", "x-ratelimit-reset-after": "4"}) == 4.0
     assert throttle.bucket_exhausted_for({"x-ratelimit-remaining": "5", "x-ratelimit-reset-after": "4"}) is None
@@ -170,3 +177,19 @@ def test_the_wait_after_a_429_is_at_least_what_the_server_asked():
     t.observe(SEARCH, 429, {"retry-after": "20"})
     t.wait(SEARCH)
     assert ft.slept == [20.0]
+
+
+@pytest.mark.parametrize(
+    ("status", "headers"),
+    [
+        (429, {"retry-after": "86400"}),
+        (429, {"retry-after": "inf"}),
+        (200, {"x-ratelimit-remaining": "0", "x-ratelimit-reset-after": "86400"}),
+    ],
+)
+def test_a_huge_server_wait_cannot_park_the_route(status, headers):
+    """A day-long retry-after or reset-after used to be slept in full by the next wait."""
+    t, ft = make()
+    t.observe(SEARCH, status, headers)
+    t.wait(SEARCH)
+    assert ft.slept == [throttle.MAX_DELAY]

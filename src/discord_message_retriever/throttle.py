@@ -39,7 +39,9 @@ from loguru import logger
 # AIMD constants. Deliberately not exposed as flags: the whole point is that it tunes
 # itself, so there is nothing to set. A 429 at least doubles the spacing (GROWTH) and is
 # floored at MIN_STEP when no header steers it; DECAY eases it back after RECOVERY clean
-# responses; MAX_DELAY bounds a garbage retry-after from parking a route for minutes.
+# responses; MAX_DELAY bounds every wait here, so a garbage retry-after or reset-after
+# cannot park a route for longer. (The retry in `request_api_data` sleeps Discord's own
+# ask first, to its own larger cap, so a genuine long wait is still honoured.)
 GROWTH = 2.0
 DECAY = 0.9
 RECOVERY = 12
@@ -60,13 +62,12 @@ def route_key(url):
 
 
 def _header_float(headers, name):
-    value = headers.get(name)
-    if value is None:
-        return None
+    """The header as a non-negative number, or None if absent, unparseable, negative or NaN."""
     try:
-        return float(value)
+        value = float(headers.get(name))
     except TypeError, ValueError:
         return None
+    return value if value >= 0 else None
 
 
 def retry_after_seconds(headers):
@@ -124,17 +125,16 @@ class AdaptiveThrottle:
 
         if status_code == 429:
             self._streak[route] = 0
-            server = retry_after_seconds(headers)
+            server = min(retry_after_seconds(headers), MAX_DELAY)
             # Discord's own retry-after is roughly the bucket's window, so a spacing below it
             # will 429 again. Remember the largest seen as a floor the recovery decay cannot
             # cross: that is what turns "converge, then keep probing back into 429s" into
             # "converge once and hold". It only ratchets up, so a tighter limit still climbs.
-            self._floor[route] = min(max(self._floor[route], server), MAX_DELAY)
+            self._floor[route] = max(self._floor[route], server)
             # At least double, never below Discord's own ask or the learned floor.
             widened = max(self._delay[route] * GROWTH, MIN_STEP, self._floor[route])
             self._delay[route] = min(widened, MAX_DELAY)
-            # The retry itself waits at least what the server asked; spacing covers the rest.
-            self._next_ok[route] = now + max(server, self._delay[route])
+            self._next_ok[route] = now + self._delay[route]
             self._announce(route)
             return
 
@@ -143,7 +143,7 @@ class AdaptiveThrottle:
         self._next_ok[route] = now + self._delay[route]
         refill = bucket_exhausted_for(headers)
         if refill is not None:
-            self._next_ok[route] = max(self._next_ok[route], now + refill)
+            self._next_ok[route] = max(self._next_ok[route], now + min(refill, MAX_DELAY))
 
         if self._delay[route] > 0:
             self._streak[route] += 1
