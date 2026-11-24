@@ -32,6 +32,8 @@ from discord_message_retriever import attachments, bounded, retriever
 
 from .conftest import blob_for, digest_for, exit_code, make_image_bytes, paging_handler, read_log_text, refs_in, spool_for
 
+needs_sigkill = pytest.mark.skipif(not hasattr(signal, "SIGKILL"), reason="needs SIGKILL (Unix only)")
+
 # Any large photo will do. BENCHMARK_IMAGE points it somewhere else; the repo-root default
 # is only a convenience, is gitignored, and the benchmark skips when it is not there.
 # Made absolute here, at import: every test then runs in a directory of its own.
@@ -870,6 +872,7 @@ def _killed_once(args):
     return attachments.compress_spooled(*args)
 
 
+@needs_sigkill
 def test_an_image_that_kills_its_worker_is_kept_and_the_rest_are_compressed(tmp_path, settings, monkeypatch):
     """A killed worker breaks the whole pool, and every job in flight fails with it.
 
@@ -892,6 +895,7 @@ def test_an_image_that_kills_its_worker_is_kept_and_the_rest_are_compressed(tmp_
     assert attachments.spooled_files(str(outdir)) == [], "and the spool still empties"
 
 
+@needs_sigkill
 def test_an_image_whose_worker_died_only_once_is_compressed_on_the_retry(tmp_path, settings, monkeypatch):
     """A worker killed for being crowded out of memory says nothing against its image:
     run alone, with the machine to itself, the same image goes through."""

@@ -2,16 +2,21 @@
 
 import datetime
 import errno
-import fcntl
 import json
 import os
 import re
 import signal
+import sys
 import threading
 import time
 
 import httpx
 import pytest
+
+try:
+    import fcntl
+except ImportError:  # Windows: topup.lock_log is a no-op there
+    fcntl = None
 
 from discord_message_retriever import attachments, dormancy, emotes, logfile, retriever, topup
 
@@ -1026,6 +1031,7 @@ def test_failed_discovery_makes_the_topup_exit_nonzero(monkeypatch, tmp_path):
     assert exit_code(topup.main) == 1
 
 
+@pytest.mark.skipif(fcntl is None, reason="needs fcntl advisory locks (Unix only)")
 def test_a_second_topup_of_the_same_log_refuses_to_run(topup_api, monkeypatch, tmp_path):
     """Two runs appending to one log both read the same cursors and both append everything
     new, so every message lands twice and both exit 0."""
@@ -1098,13 +1104,16 @@ def test_interrupted_topup_saves_attachment_jobs_for_rescue(monkeypatch, tmp_pat
     assert rescued_jobs(tmp_path) == [ATTACHMENT_JOB]
 
 
-@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP])
-def test_a_terminated_topup_saves_attachment_jobs_for_rescue(monkeypatch, tmp_path, signum):
+# On Windows os.kill(SIGTERM) is TerminateProcess, which would end pytest itself.
+@pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX signal delivery (Unix only)")
+@pytest.mark.parametrize("signame", ["SIGTERM", "SIGHUP"])
+def test_a_terminated_topup_saves_attachment_jobs_for_rescue(monkeypatch, tmp_path, signame):
     """`kill`, a systemd stop and a closed terminal take the Ctrl-C path.
 
     At their default disposition they ended the process without unwinding it: the log had
     taken the messages and the cursor, and their attachment URLs were simply gone.
     """
+    signum = getattr(signal, signame)
     before = signal.getsignal(signum)
 
     def terminated():
