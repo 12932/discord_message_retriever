@@ -830,6 +830,74 @@ def _stage_and_hang(staging):
         time.sleep(120)
 
 
+def _distinct_images(count):
+    """`count` small PNGs with different bytes, so each gets its own spool entry."""
+    return [make_image_bytes(size=(32 + i, 32)) for i in range(count)]
+
+
+def _spool(payloads, outdir):
+    spool = pathlib.Path(attachments.spool_dir(str(outdir)))
+    spool.mkdir(parents=True)
+    for payload in payloads:
+        spool_for(payload, outdir).write_bytes(payload)
+
+
+def _killed_on_the_marked_image(args):
+    """A compress worker the OOM killer takes, every time it tries to encode one image."""
+    spool_file, outdir, _settings, crashed = (*args, None)[:4]
+    if crashed is None and os.path.basename(spool_file) == pathlib.Path(f"{outdir}.poison").read_text():
+        os.kill(os.getpid(), signal.SIGKILL)
+    return attachments.compress_spooled(*args)
+
+
+def _killed_once(args):
+    """A compress worker killed the first time it meets one image, and fine after that."""
+    spool_file, outdir = args[:2]
+    marker = pathlib.Path(f"{outdir}.died")
+    if os.path.basename(spool_file) == pathlib.Path(f"{outdir}.poison").read_text() and not marker.exists():
+        marker.write_text("once")
+        os.kill(os.getpid(), signal.SIGKILL)
+    return attachments.compress_spooled(*args)
+
+
+def test_an_image_that_kills_its_worker_is_kept_and_the_rest_are_compressed(tmp_path, settings, monkeypatch):
+    """A killed worker breaks the whole pool, and every job in flight fails with it.
+
+    That used to end the compress phase with a traceback, and an image that did it every
+    time meant the spool could never be emptied. Real processes, because the failure is
+    one: nothing short of a dead worker raises BrokenProcessPool.
+    """
+    payloads = _distinct_images(7)
+    poison = payloads[3]
+    outdir = tmp_path / "att"
+    _spool(payloads, outdir)
+    pathlib.Path(f"{outdir}.poison").write_text(digest_for(poison))
+    monkeypatch.setattr(attachments, "_compress_worker", _killed_on_the_marked_image)
+
+    counts = attachments.run_compress_phase(str(outdir), settings)
+
+    assert counts == {attachments.STATUS_OK: 6, attachments.STATUS_ORIGINAL: 1}
+    assert blob_for(poison, outdir, ".png").read_bytes() == poison, "the culprit is kept exactly as it arrived"
+    assert all(blob_for(payload, outdir).exists() for payload in payloads if payload is not poison)
+    assert attachments.spooled_files(str(outdir)) == [], "and the spool still empties"
+
+
+def test_an_image_whose_worker_died_only_once_is_compressed_on_the_retry(tmp_path, settings, monkeypatch):
+    """A worker killed for being crowded out of memory says nothing against its image:
+    run alone, with the machine to itself, the same image goes through."""
+    payloads = _distinct_images(5)
+    outdir = tmp_path / "att"
+    _spool(payloads, outdir)
+    pathlib.Path(f"{outdir}.poison").write_text(digest_for(payloads[2]))
+    monkeypatch.setattr(attachments, "_compress_worker", _killed_once)
+
+    counts = attachments.run_compress_phase(str(outdir), settings)
+
+    assert counts == {attachments.STATUS_OK: 5}
+    assert all(blob_for(payload, outdir).exists() for payload in payloads)
+    assert attachments.spooled_files(str(outdir)) == []
+
+
 def test_blobs_are_staged_in_one_directory_not_beside_their_shard(tmp_path, settings, monkeypatch):
     """An abandoned staging file must be findable without walking all 256 shards."""
     payload = make_image_bytes()

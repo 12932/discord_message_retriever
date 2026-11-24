@@ -1199,13 +1199,16 @@ def _init_worker():
         signal.signal(signal.SIGINT, signal.SIG_IGN)
 
 
-def compress_spooled(spool_file, outdir, settings):
+def compress_spooled(spool_file, outdir, settings, crashed=None):
     """Encode one spooled download into `outdir`, deleting the spool copy once settled.
 
     Returns (spool_file, status, detail). Runs in a pool subprocess, so it shares
     nothing with the parent and raises nothing. The spool file is removed only after
     its bytes exist under a final name, so an interrupt at any point loses nothing and
     a re-run converges: worst case is one redundant re-encode.
+
+    `crashed` is why the encode is not to be attempted again - see _compress_alone - in
+    which case the bytes are stored as they are.
     """
     digest = os.path.basename(spool_file)
     staging = staging_dir(outdir)
@@ -1230,7 +1233,7 @@ def compress_spooled(spool_file, outdir, settings):
             _remove_quietly(spool_file)
             return spool_file, STATUS_EXISTS, ""
 
-        reason = _encode_or_reason(raw, blob_path(digest, ".avif", outdir), settings, staging)
+        reason = crashed or _encode_or_reason(raw, blob_path(digest, ".avif", outdir), settings, staging)
         if reason is None:
             _remove_quietly(spool_file)
             return spool_file, STATUS_OK, ""
@@ -1250,6 +1253,33 @@ def compress_spooled(spool_file, outdir, settings):
 def _compress_worker(args):
     """Unpack one pool task. A module-level function so it pickles."""
     return compress_spooled(*args)
+
+
+def _compress_alone(spool_file, outdir, settings):
+    """Compress one suspect in a worker of its own. Returns what compress_spooled does.
+
+    A worker that dies - the OOM killer, a decoder that segfaults - breaks its whole pool:
+    every job in flight fails alike and nothing says which one did it. Run alone, a job
+    that was only starved by its neighbours now has the machine to itself and goes
+    through, and the one that kills its worker again has named itself. That one is kept
+    as its original, like anything else that will not convert, so the spool still empties.
+    """
+    from concurrent.futures import ProcessPoolExecutor
+    from concurrent.futures.process import BrokenProcessPool
+
+    for crashed in (None, "the encoder crashed on it, twice"):
+        solo = ProcessPoolExecutor(max_workers=1, initializer=_init_worker)
+        try:
+            return solo.submit(_compress_worker, (spool_file, outdir, settings, crashed)).result()
+        except BrokenProcessPool:
+            continue
+        except KeyboardInterrupt:
+            _discard_partials_of(_stop_pool_now(solo), staging_dir(outdir))
+            raise
+        finally:
+            solo.shutdown(wait=False, cancel_futures=True)
+    # Not even reading and storing it survived, so it stays spooled for the next run.
+    return spool_file, STATUS_FAILED, "its worker died, even storing it unconverted"
 
 
 def _stop_pool_now(pool):
@@ -1313,6 +1343,7 @@ def run_compress_phase(outdir, settings, order=None):
     # Imported lazily so importing this module does not pull in multiprocessing, and so
     # the test suite can swap the pool for threads.
     from concurrent.futures import ProcessPoolExecutor
+    from concurrent.futures.process import BrokenProcessPool
 
     counts = Counter()
     sweep_abandoned_partials(outdir)
@@ -1330,12 +1361,36 @@ def run_compress_phase(outdir, settings, order=None):
 
     unsubmitted = iter(files)
     pool = ProcessPoolExecutor(max_workers=workers, initializer=_init_worker)
+    paths = {}  # future -> spool file, so a pool that dies can say what it was holding
 
     def hand_out(count):
-        return {pool.submit(_compress_worker, (path, outdir, settings)) for path in itertools.islice(unsubmitted, count)}
+        batch = {pool.submit(_compress_worker, (path, outdir, settings)): path for path in itertools.islice(unsubmitted, count)}
+        paths.update(batch)
+        return set(batch)
 
     try:
         with alive_bar(total=len(files), title="Compressing") as bar:
+
+            def settle(path, status, detail):
+                counts[status] += 1
+                if status == STATUS_ORIGINAL:
+                    # Kept, not lost - but worth saying out loud, since it is the one
+                    # case where an attachment does not get compressed.
+                    logger.info(f"Kept {os.path.basename(path)} uncompressed; would not convert ({detail})")
+                elif status == STATUS_FAILED:
+                    logger.warning(f"Could not compress {path}: {detail}")
+                bar()
+
+            def settle_or_suspect(futures):
+                """Settle each finished future; return the spool files of those a dead pool took down."""
+                suspects = []
+                for future in futures:
+                    try:
+                        settle(*future.result())
+                    except BrokenProcessPool:
+                        suspects.append(paths[future])
+                return suspects
+
             # Taken in the order they finish, never the order they were handed out. In
             # submission order - which is what pool.map yields - one large photo near the
             # head of the list holds back every result behind it: the bar sits at 0/s
@@ -1345,17 +1400,21 @@ def run_compress_phase(outdir, settings, order=None):
             in_flight = hand_out(2 * workers)
             while in_flight:
                 done, in_flight = futures_wait(in_flight, timeout=COMPRESS_POLL, return_when=FIRST_COMPLETED)
-                for future in done:
-                    path, status, detail = future.result()
-                    counts[status] += 1
-                    if status == STATUS_ORIGINAL:
-                        # Kept, not lost - but worth saying out loud, since it is the one
-                        # case where an attachment does not get compressed.
-                        logger.info(f"Kept {os.path.basename(path)} uncompressed; would not convert ({detail})")
-                    elif status == STATUS_FAILED:
-                        logger.warning(f"Could not compress {path}: {detail}")
-                    bar()
-                in_flight |= hand_out(len(done))
+                suspects = settle_or_suspect(done)
+                if not suspects:
+                    in_flight |= hand_out(len(done))
+                    continue
+
+                # A worker died and the pool went with it. Whatever else it held fails the
+                # same way, at once, so collect those too, then find the cause by running
+                # each alone - see _compress_alone - and carry on with a fresh pool.
+                suspects += settle_or_suspect(futures_wait(in_flight).done)
+                pool.shutdown(wait=False, cancel_futures=True)
+                logger.warning(f"A compression worker died; retrying the {len(suspects)} attachment(s) its pool was holding, one at a time")
+                for path in suspects:
+                    settle(*_compress_alone(path, outdir, settings))
+                pool = ProcessPoolExecutor(max_workers=workers, initializer=_init_worker)
+                in_flight = hand_out(2 * workers)
     except KeyboardInterrupt:
         # Every worker we just killed was mid-encode, so each left a staging file that is
         # certainly abandoned rather than merely old. Clearing them now means a Ctrl-C

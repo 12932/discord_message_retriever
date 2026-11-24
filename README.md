@@ -333,6 +333,14 @@ compressed. A kept original counts as done: it does not fail the run, and a late
 will not retry a conversion that is never going to work. This covers video frames too —
 the extracted PNG is already spooled, so a frame the encoder dislikes is kept as PNG.
 
+An image that kills the encoder outright is handled the same way. A worker taken by the
+OOM killer, or by a decoder that segfaults, breaks the whole pool, and nothing says which
+of the images in flight did it. So each of them is retried alone. One that was only
+crowded out of memory now has the machine to itself and goes through; one that kills its
+worker a second time has named itself, and is kept as its original with the reason
+`the encoder crashed on it, twice`. The sweep then carries on with a fresh pool, so the
+spool still ends up empty.
+
 The one case that does *not* fail safe is a video whose first frame cannot be read at
 all. ffmpeg reads it over the network, so when that fails there are no bytes in hand —
 keeping the original would mean downloading the whole video, which is the thing this is
