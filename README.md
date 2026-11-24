@@ -744,6 +744,12 @@ working if those limits change. On the search endpoint, which always sends a `re
 that means a single teaching 429 and then effectively none — the rest of a several-thousand
 thread guild runs clean.
 
+Only a route's own limit teaches it. A 429 for the global limit or a shared one
+(`x-ratelimit-global`, or an `x-ratelimit-scope` of `global` or `shared`) is waited out once
+and leaves the pace alone, and what a route has learned lapses after 15 minutes without a
+429 — so one stray `retry-after` cannot slow every remaining page of a multi-hour walk. A
+limit that is real, like search's, just teaches it again, at about one 429 every 15 minutes.
+
 Nothing to configure. It keys on the route, so the tightly limited search paces itself
 without slowing the message walk — which shares neither its bucket nor its pace — and it
 resets each run. The first time it slows a route, it says so:

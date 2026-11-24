@@ -18,6 +18,11 @@ This is the proactive half. It spaces requests per route and tunes that spacing 
     back, since a spacing under that window will simply 429 again. That floor is what turns
     "converge, then keep probing back into 429s" into "converge once and hold": on the search
     endpoint, which always sends a retry-after, it means a single teaching 429 and then none.
+  - **Only this route's own limit teaches it, and not for ever.** A 429 for the global limit
+    or a shared one says nothing about this route's bucket, so it is waited out once and
+    changes nothing. And a retry-after is one sample: after FLOOR_TTL without a 429 the route
+    forgets what it learned, so a stray one cannot slow the rest of a multi-hour walk. A
+    limit that is real just teaches it again, at one 429 per FLOOR_TTL.
 
 That is AIMD, the shape TCP uses to find a link's capacity without being told it; here it
 finds the fastest rate a route will tolerate. On an endpoint that gives no retry-after it
@@ -41,12 +46,14 @@ from loguru import logger
 # floored at MIN_STEP when no header steers it; DECAY eases it back after RECOVERY clean
 # responses; MAX_DELAY bounds every wait here, so a garbage retry-after or reset-after
 # cannot park a route for longer. (The retry in `request_api_data` sleeps Discord's own
-# ask first, to its own larger cap, so a genuine long wait is still honoured.)
+# ask first, to its own larger cap, so a genuine long wait is still honoured.) FLOOR_TTL
+# is how long a route must run without a 429 before what one taught it is forgotten.
 GROWTH = 2.0
 DECAY = 0.9
 RECOVERY = 12
 MIN_STEP = 0.5
 MAX_DELAY = 60.0
+FLOOR_TTL = 15 * 60.0
 
 _SNOWFLAKE = re.compile(r"/\d{5,}")
 
@@ -108,6 +115,7 @@ class AdaptiveThrottle:
         self._next_ok = defaultdict(float)  # route -> clock() time the next request may go
         self._streak = defaultdict(int)  # route -> consecutive clean responses
         self._floor = defaultdict(float)  # route -> largest retry-after seen; decay stops here
+        self._taught = defaultdict(float)  # route -> clock() time of the last 429 it learned from
         self._announced = defaultdict(float)  # route -> highest spacing already logged
 
     def wait(self, url):
@@ -124,19 +132,28 @@ class AdaptiveThrottle:
         now = self._clock()
 
         if status_code == 429:
-            self._streak[route] = 0
             server = min(retry_after_seconds(headers), MAX_DELAY)
-            # Discord's own retry-after is roughly the bucket's window, so a spacing below it
-            # will 429 again. Remember the largest seen as a floor the recovery decay cannot
-            # cross: that is what turns "converge, then keep probing back into 429s" into
-            # "converge once and hold". It only ratchets up, so a tighter limit still climbs.
-            self._floor[route] = max(self._floor[route], server)
-            # At least double, never below Discord's own ask or the learned floor.
-            widened = max(self._delay[route] * GROWTH, MIN_STEP, self._floor[route])
-            self._delay[route] = min(widened, MAX_DELAY)
-            self._next_ok[route] = now + self._delay[route]
-            self._announce(route)
+            # A global or shared limit is not this route's bucket: wait it out, learn nothing.
+            if not headers.get("x-ratelimit-global") and headers.get("x-ratelimit-scope") not in ("global", "shared"):
+                self._streak[route] = 0
+                self._taught[route] = now
+                # Discord's own retry-after is roughly the bucket's window, so a spacing below
+                # it will 429 again. Remember the largest seen as a floor the recovery decay
+                # cannot cross: that is what turns "converge, then keep probing back into 429s"
+                # into "converge once and hold". It ratchets up, so a tighter limit still climbs.
+                self._floor[route] = max(self._floor[route], server)
+                # At least double, never below Discord's own ask or the learned floor.
+                widened = max(self._delay[route] * GROWTH, MIN_STEP, self._floor[route])
+                self._delay[route] = min(widened, MAX_DELAY)
+                self._announce(route)
+            self._next_ok[route] = now + max(server, self._delay[route])
             return
+
+        if self._floor[route] and now - self._taught[route] >= FLOOR_TTL:
+            # One retry-after is a sample, not a law: forget the route, floor and spacing both,
+            # so a limit that is real teaches it afresh and a stray one stops costing.
+            for learned in (self._delay, self._floor, self._streak, self._announced):
+                learned.pop(route, None)
 
         # Any non-429 means the bucket let us in. Schedule the next request by the current
         # spacing, then let Discord's own counter push it out further if the bucket is spent.

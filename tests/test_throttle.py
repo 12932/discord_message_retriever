@@ -193,3 +193,61 @@ def test_a_huge_server_wait_cannot_park_the_route(status, headers):
     t.observe(SEARCH, status, headers)
     t.wait(SEARCH)
     assert ft.slept == [throttle.MAX_DELAY]
+
+
+# --- what a 429 is allowed to teach ---------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "not_ours",
+    [{"x-ratelimit-global": "true"}, {"x-ratelimit-scope": "global"}, {"x-ratelimit-scope": "shared"}],
+)
+def test_a_global_or_shared_429_is_waited_out_once_and_teaches_nothing(not_ours):
+    """It is not this route's bucket, so it must not slow every later page of the walk."""
+    t, ft = make()
+    t.observe(MESSAGES, 429, {"retry-after": "45", **not_ours})
+    t.wait(MESSAGES)
+    assert ft.slept == [45.0], "the limit itself is still honoured"
+
+    t.observe(MESSAGES, 200, {})
+    t.wait(MESSAGES)
+    assert ft.slept == [45.0], "and then the route is back to paying nothing"
+    assert t.spacing(MESSAGES) == 0.0
+
+
+def test_a_global_429_does_not_move_a_floor_the_route_already_learned():
+    t, _ = make()
+    t.observe(SEARCH, 429, {"retry-after": "3", "x-ratelimit-scope": "user"})
+    t.observe(SEARCH, 429, {"retry-after": "30", "x-ratelimit-scope": "global"})
+    for _ in range(throttle.RECOVERY):
+        t.observe(SEARCH, 200, {})
+    assert t.spacing(SEARCH) == 3.0
+
+
+def test_a_floor_expires_once_the_route_has_run_clean_for_long_enough():
+    """One stray retry-after used to pin the route for the rest of the run."""
+    t, ft = make()
+    t.observe(SEARCH, 429, {"retry-after": "4"})
+
+    ft.now += throttle.FLOOR_TTL - 1
+    t.observe(SEARCH, 200, {})
+    assert t.spacing(SEARCH) == 4.0, "not yet: until then it holds, which is what keeps search clear"
+
+    ft.now += 1
+    t.observe(SEARCH, 200, {})
+    t.wait(SEARCH)
+    assert t.spacing(SEARCH) == 0.0
+    assert ft.slept == []
+
+    t.observe(SEARCH, 429, {"retry-after": "4"})
+    assert t.spacing(SEARCH) == 4.0, "a limit that is real simply teaches it again"
+
+
+def test_a_fresh_429_restarts_the_expiry():
+    t, ft = make()
+    t.observe(SEARCH, 429, {"retry-after": "4"})
+    ft.now += throttle.FLOOR_TTL - 1
+    t.observe(SEARCH, 429, {"retry-after": "4"})
+    ft.now += throttle.FLOOR_TTL - 1
+    t.observe(SEARCH, 200, {})
+    assert t.spacing(SEARCH) >= 4.0
