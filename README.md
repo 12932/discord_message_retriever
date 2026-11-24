@@ -497,11 +497,12 @@ content addressing, no hashing, no index and no blob store — the id in the fil
 the key. An interrupted run loses only what was in flight; re-run it, or point
 `discord-emote-download` at the log, and it picks up exactly where it left off.
 
-Everything is found in the messages themselves — the inline `<:name:id>` markup and each
-message's reactions — rather than from the guild emoji endpoint. That costs no
-rate-limited requests and works on a log from a guild you have since left. Reactions
-matter: in a 200k-message sample they carried 28% of the distinct emote ids that never
-appeared inline.
+Everything is found in the messages themselves — the inline `<:name:id>` markup in the
+content and embeds, the emoji on polls and buttons, and each message's reactions — rather
+than from the guild emoji endpoint. That costs no rate-limited requests and works on a
+log from a guild you have since left. Reactions matter: in a 200k-message sample they
+carried 28% of the distinct emote ids that never appeared inline. A forwarded message is
+read through to the message it carries, emotes and stickers alike.
 
 Two rules in the fetch are worth knowing, because both prevent silently storing a worse
 version of an asset:

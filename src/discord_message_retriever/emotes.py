@@ -258,14 +258,48 @@ def merge_jobs(jobs, into=None):
     return merged
 
 
+def _is_snowflake(asset_id):
+    """Whether `asset_id` is plain digits, the only thing safe to put in a filename and a URL."""
+    asset_id = str(asset_id or "")
+    return asset_id.isascii() and asset_id.isdigit()
+
+
+def _merge_emoji(emoji, merged):
+    """Fold in one emoji object, the shape reactions, poll answers and buttons all carry."""
+    # A unicode emoji has a null `id` and the character itself in `name`: nothing to fetch.
+    if _is_snowflake(emoji.get("id")):
+        merge_jobs([emote_job(emoji["id"], emoji.get("name"), emoji.get("animated"))], merged)
+
+
+def _merge_emotes_under(node, merged):
+    """Fold in every emote beneath `node`: markup in any string, and any `emoji` object."""
+    if isinstance(node, str):
+        for animated, name, asset_id in EMOTE_PATTERN.findall(node):
+            merge_jobs([emote_job(asset_id, name, animated == "a")], merged)
+    elif isinstance(node, list):
+        for item in node:
+            _merge_emotes_under(item, merged)
+    elif isinstance(node, dict):
+        for key, value in node.items():
+            if key == "emoji" and isinstance(value, dict):
+                _merge_emoji(value, merged)
+            else:
+                _merge_emotes_under(value, merged)
+
+
 def collect_jobs(message):
     """Every emote and sticker on `message`, deduped by id. Returns [] when there are none.
 
     Emotes come from the inline `<:name:id>` markup in the content and from the emoji on
     each reaction; skipping reactions would lose about a quarter of the distinct ids in
-    a real log, because plenty of emotes are only ever reacted with. Stickers come from
-    `sticker_items` and from the legacy `stickers` array, which routinely carry the same
-    sticker on one message.
+    a real log, because plenty of emotes are only ever reacted with. Embeds, polls and
+    components are searched whole, since bots put markup in any of their text. Stickers
+    come from `sticker_items` and from the legacy `stickers` array, which routinely
+    carry the same sticker on one message.
+
+    A forward is empty at the top level and carries the real message in
+    `message_snapshots`, usually from another guild, so no other message would ever
+    supply its ids.
 
     Unlike attachments.collect_jobs this does not record the message id. An emote has no
     attribution to preserve - it belongs to a guild, and the same id from two messages is
@@ -273,30 +307,26 @@ def collect_jobs(message):
     """
     merged = {}
 
-    for match in EMOTE_PATTERN.finditer(message.get("content") or ""):
-        animated, name, asset_id = match.groups()
-        merge_jobs([emote_job(asset_id, name, animated == "a")], merged)
+    for key in ("content", "embeds", "poll", "components"):
+        if message.get(key):
+            _merge_emotes_under(message[key], merged)
 
     for reaction in message.get("reactions") or []:
-        emoji = reaction.get("emoji") or {}
-        asset_id = emoji.get("id")
-        if not asset_id:
-            # A unicode emoji: `id` is explicitly null and `name` holds the character
-            # itself. There is nothing to download.
-            continue
-        merge_jobs([emote_job(asset_id, emoji.get("name"), emoji.get("animated"))], merged)
+        _merge_emoji(reaction.get("emoji") or {}, merged)
 
     for key in ("sticker_items", "stickers"):
         for sticker in message.get(key) or []:
-            asset_id = sticker.get("id")
-            if not asset_id:
+            if not _is_snowflake(sticker.get("id")):
                 continue
             # Defaults to 0, which no candidate table matches, so an entry without a
             # declared format is reported rather than guessed at.
             merge_jobs(
-                [sticker_job(asset_id, sticker.get("name"), sticker.get("format_type", 0))],
+                [sticker_job(sticker["id"], sticker.get("name"), sticker.get("format_type", 0))],
                 merged,
             )
+
+    for snapshot in message.get("message_snapshots") or []:
+        merge_jobs(collect_jobs(snapshot.get("message") or {}), merged)
 
     return list(merged.values())
 

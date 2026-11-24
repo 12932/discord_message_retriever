@@ -216,6 +216,77 @@ def test_an_emote_and_a_sticker_are_separate_jobs():
     assert {job["kind"] for job in emotes.collect_jobs(msg)} == {"emote", "sticker"}
 
 
+# --- discovery: forwards, embeds, polls and components ----------------------------------
+
+
+def test_a_forward_yields_the_emotes_and_stickers_in_its_snapshot():
+    """A forward has empty content of its own; the real message is in `message_snapshots`."""
+    msg = message(1, content="")
+    msg["message_reference"] = {"type": 1, "channel_id": "200", "message_id": "300"}
+    msg["message_snapshots"] = [
+        {
+            "message": {
+                "type": 0,
+                "content": f"<:flushedbread:{STATIC_ID}> <a:widePeepoHappy:{ANIMATED_ID}>",
+                "sticker_items": [{"id": LOTTIE_ID, "name": "Wave", "format_type": 3}],
+                "embeds": [],
+                "attachments": [],
+            }
+        }
+    ]
+
+    assert emotes.collect_jobs(msg) == [
+        {"kind": "emote", "asset_id": STATIC_ID, "name": "flushedbread", "animated": False, "format_type": 0},
+        {"kind": "emote", "asset_id": ANIMATED_ID, "name": "widePeepoHappy", "animated": True, "format_type": 0},
+        {"kind": "sticker", "asset_id": LOTTIE_ID, "name": "Wave", "animated": False, "format_type": 3},
+    ]
+
+
+def test_an_emote_in_a_bot_embed_is_found():
+    msg = message(1, content="")
+    msg["embeds"] = [
+        {
+            "type": "rich",
+            "title": "Leaderboard",
+            "description": f"<a:widePeepoHappy:{ANIMATED_ID}> 1st place",
+            "fields": [{"name": "Prize", "value": f"<:flushedbread:{STATIC_ID}>"}],
+        }
+    ]
+
+    assert [(job["asset_id"], job["animated"]) for job in emotes.collect_jobs(msg)] == [
+        (ANIMATED_ID, True),
+        (STATIC_ID, False),
+    ]
+
+
+def test_poll_answer_and_button_emoji_become_jobs():
+    msg = message(1, content="")
+    msg["poll"] = {
+        "question": {"text": "Which?"},
+        "answers": [
+            {"answer_id": 1, "poll_media": {"text": "This", "emoji": {"id": REACTION_ID, "name": "OMEGALUL"}}},
+            {"answer_id": 2, "poll_media": {"text": "That", "emoji": {"id": None, "name": "\U0001f1f3"}}},
+        ],
+    }
+    button = {"type": 2, "label": "Join", "emoji": {"id": ANIMATED_ID, "name": "dance", "animated": True}}
+    msg["components"] = [{"type": 1, "components": [button]}]
+
+    assert [(job["asset_id"], job["animated"]) for job in emotes.collect_jobs(msg)] == [
+        (REACTION_ID, False),
+        (ANIMATED_ID, True),
+    ]
+
+
+@pytest.mark.parametrize("asset_id", ["../../../tmp/x", "12/34", "١٢٣"])
+def test_an_id_that_is_not_a_plain_number_is_never_used(asset_id):
+    """The id goes into a filename and a URL, so anything but ASCII digits is dropped."""
+    msg = message(1, content="")
+    msg["reactions"] = [{"emoji": {"id": asset_id, "name": "x"}, "count": 1}]
+    msg["sticker_items"] = [{"id": asset_id, "name": "x", "format_type": 1}]
+
+    assert emotes.collect_jobs(msg) == []
+
+
 # --- URL candidate tables ---------------------------------------------------------------
 
 
