@@ -5,6 +5,7 @@ import errno
 import fcntl
 import json
 import os
+import re
 import signal
 import threading
 import time
@@ -405,7 +406,7 @@ def test_new_channels_are_found_and_read_from_the_start(mock_api):
         return httpx.Response(200, json=[])
 
     mock_api(handler)
-    guild_id, new, failures, _, _ = topup.discover_new_channels(["100"])
+    guild_id, new, failures, *_ = topup.discover_new_channels(["100"])
 
     assert guild_id == "77"
     assert new == ["555"], "only the channel missing from the log"
@@ -424,7 +425,7 @@ def test_discovery_includes_threads_the_log_has_never_seen(mock_api):
         return httpx.Response(200, json=[])
 
     mock_api(handler)
-    guild_id, new, failures, _, _ = topup.discover_new_channels(["100"])
+    guild_id, new, failures, *_ = topup.discover_new_channels(["100"])
 
     assert new == ["900"], "the thread counts as new; the logged channel does not"
     assert failures == []
@@ -444,7 +445,7 @@ def test_discovery_reports_a_failed_listing_instead_of_shrugging(mock_api):
         return httpx.Response(200, json=[])
 
     mock_api(handler)
-    guild_id, new, failures, _, _ = topup.discover_new_channels(["100"])
+    guild_id, new, failures, *_ = topup.discover_new_channels(["100"])
 
     assert guild_id == "77"
     assert new == []
@@ -453,7 +454,78 @@ def test_discovery_reports_a_failed_listing_instead_of_shrugging(mock_api):
 
 def test_discovery_degrades_gracefully_without_a_guild(mock_api):
     mock_api(lambda request: httpx.Response(200, json={"name": "dm"}))  # no guild_id
-    assert topup.discover_new_channels(["100"]) == (None, [], [], {}, set())
+    assert topup.discover_new_channels(["100"]) == (None, [], [], {}, set(), None)
+
+
+def guild_with_three_channels(urls=None):
+    """A fake guild whose channels 100, 200 and 300 each hold messages; 100 has a thread."""
+    live = [message(i, channel_id="100") for i in range(1000, 1105)]
+    live += [message(i, channel_id="200") for i in range(2000, 2010)]
+    live += [message(i, channel_id="300") for i in range(3000, 3010)]
+    live += [message(i, channel_id="150") for i in range(1500, 1503)]
+    pager = paging_handler(live)
+
+    def handler(request):
+        url = str(request.url)
+        if urls is not None:
+            urls.append(url)
+        if url.split("?")[0].endswith("/threads/active"):
+            return httpx.Response(200, json={"threads": [thread_object("150", parent_id="100", last_message_id="1502")]})
+        if "/guilds/" in url and url.split("?")[0].endswith("/channels"):
+            listing = [{"id": cid, "type": 0, "name": f"chan-{cid}", "last_message_id": last} for cid, last in CHANNELS]
+            return httpx.Response(200, json=listing)
+        return pager(request)
+
+    return handler
+
+
+CHANNELS = [("100", "1104"), ("200", "2009"), ("300", "3009")]
+
+
+def test_topping_up_a_one_channel_log_stays_inside_that_channel(monkeypatch, tmp_path):
+    """A log taken with `<channel> json channel` is that channel and its threads.
+
+    Discovery used to treat every other channel in the guild as "not in the log yet" and
+    read each from its creation, so one top-up turned a single-channel archive into the
+    whole guild.
+    """
+    install_topup_client(monkeypatch, guild_with_three_channels())
+    log = write_log(tmp_path, LOGGED, name="discord_log_100_general_2026-01-01_00_00_00.jsonl")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["prog", str(log)])
+
+    assert run_topup() == 0
+    channels = {json.loads(line)["channel_id"] for line in read_log_text(log).splitlines()}
+    assert channels == {"100", "150"}, "the channel and its thread, and nothing else in the guild"
+
+
+@pytest.mark.parametrize("name", ["discord_log_1_TestGuild_2026-01-01_00_00_00.jsonl", "renamed.jsonl"])
+def test_a_guild_log_still_discovers_the_whole_guild(monkeypatch, tmp_path, name):
+    """Named for the guild, or renamed so the name says nothing, a log covers the guild."""
+    install_topup_client(monkeypatch, guild_with_three_channels())
+    log = write_log(tmp_path, LOGGED, name=name)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["prog", str(log)])
+
+    assert run_topup() == 0
+    channels = {json.loads(line)["channel_id"] for line in read_log_text(log).splitlines()}
+    assert channels == {"100", "150", "200", "300"}
+
+
+def test_planning_asks_nothing_about_a_channel_the_listings_described(monkeypatch, tmp_path):
+    """The guild and thread listings are fetched on every run and carry each channel's
+    name and newest message id, so asking for every channel again by id only repeated
+    them: over a third of a quiet run's requests."""
+    urls = []
+    install_topup_client(monkeypatch, guild_with_three_channels(urls))
+    log = write_log(tmp_path, LOGGED, name="discord_log_1_TestGuild_2026-01-01_00_00_00.jsonl")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["prog", str(log)])
+
+    assert run_topup() == 0
+    described = [u for u in urls if re.search(r"/channels/\d+$", u)]
+    assert described == ["https://discord.com/api/v9/channels/100"], "only the one lookup that finds the guild"
+    assert not any(re.search(r"/guilds/\d+$", u) for u in urls), "the guild's name is only needed by --no-append"
 
 
 # --- end to end ----------------------------------------------------------------------

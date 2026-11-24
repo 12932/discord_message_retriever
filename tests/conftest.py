@@ -242,7 +242,12 @@ def paging_handler(live, die_after_pages=None, denied=()):
 
         # The guild's channel listing: every channel this fake holds messages for.
         if "/guilds/" in url and url.split("?")[0].endswith("/channels"):
-            listing = [{"id": cid, "type": 0} for cid in sorted(by_channel)]
+            # Listed the way real Discord lists them: each entry is the full channel
+            # object, last_message_id included.
+            listing = [
+                {"id": cid, "type": 0, "name": f"chan-{cid}", "last_message_id": str(max(int(m["id"]) for m in msgs))}
+                for cid, msgs in sorted(by_channel.items())
+            ]
             return httpx.Response(200, json=listing)
 
         if "/channels/" not in url:

@@ -16,6 +16,7 @@ import argparse
 import contextlib
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -72,6 +73,9 @@ class Discovery(NamedTuple):
     # every channel a name pattern matched, and every thread under an excluded parent. The
     # caller uses it to drop matching channels already in the log, not only new ones.
     excluded: set = frozenset()
+    # Channel id -> ChannelDescription for everything the listings returned, so planning
+    # does not ask for each of them again by id.
+    described: dict | None = None
 
 
 class Deferral(NamedTuple):
@@ -181,6 +185,7 @@ def plan_targets(
     schedule=None,
     threads=None,
     recheck_threads=False,
+    described=None,
 ):
     """Resolve each channel's name and estimate how much is new, before fetching starts.
 
@@ -206,6 +211,11 @@ def plan_targets(
     worth of hidden channels costing two rate-limited requests each on every single run.
     A refusal here is recorded before the second request is even attempted, so a lost
     channel costs one request rather than two.
+
+    `described` is what discovery's listings already said about each target. A target
+    found there is not asked for again by id - on a quiet run those requests were over a
+    third of the total - and one that refuses us is caught by the fetch instead, which
+    records the refusal just the same.
 
     `schedule` and `threads` together skip threads that have gone quiet: `threads` says
     which targets are threads and what Discord last reported for them, and `schedule`
@@ -272,15 +282,16 @@ def plan_targets(
     if not targets:
         return plan, estimated_total, deferred
 
-    # One request per channel to describe it, plus a search only for the ones that turn
-    # out to have something new, so on a large guild this is a visible pause. Say what
-    # it is doing and show it moving - and do not promise a search per channel, which is
-    # exactly what this no longer does.
+    # A describe for whatever the listings did not cover, plus a search only for the
+    # channels that turn out to have something new, so on a large guild this can be a
+    # visible pause. Say what it is doing and show it moving.
     logger.info(f"Checking {len(targets)} channel(s) for anything posted since the log")
 
     with alive_bar(total=len(targets), title="Checking") as bar:
         for channel_id, (after_id, note) in targets.items():
-            description, status = retriever.try_describe_channel(channel_id)
+            description, status = (described or {}).get(channel_id), "ok"
+            if description is None:
+                description, status = retriever.try_describe_channel(channel_id)
             if status == "no-access":
                 # An outright refusal, and the only thing that widens the schedule. A
                 # rate limit or a transport error lands in "error" and is left alone:
@@ -355,7 +366,19 @@ def _guild_probe_order(known_channel_ids, backoff):
     return due + deferred
 
 
-def discover_new_channels(known_channel_ids, backoff=None, channel_filter=None):
+_LOG_SCOPE = re.compile(r"discord_log_(\d+)_")
+
+
+def log_scope_id(path):
+    """The guild or channel id a log was taken for, read from its `discord_log_<id>_` name.
+
+    None when the file has been renamed, which reads as a whole-guild log.
+    """
+    match = _LOG_SCOPE.match(os.path.basename(str(path)))
+    return match.group(1) if match else None
+
+
+def discover_new_channels(known_channel_ids, backoff=None, channel_filter=None, scope_id=None):
     """Channel and thread ids in the guild that the log does not cover yet.
 
     The guild is inferred from a channel already in the log, so no extra argument is
@@ -378,6 +401,11 @@ def discover_new_channels(known_channel_ids, backoff=None, channel_filter=None):
     their threads left unlisted, and are collected into `Discovery.excluded` so the caller
     can also drop them from the log's existing targets. Excluding names needs this listing,
     so a run that cannot read it falls back to literal ids alone.
+
+    `scope_id` is the id the log was taken for. When that is a channel rather than the
+    guild, discovery stays inside it: the channel and its threads, which is what a
+    `channel` retrieval covers. Without this, topping up a one-channel log pulled every
+    other channel in the guild into it, from creation.
 
     Only one channel needs to answer for the guild to be known, so `backoff` is used to
     put the ones that have been answering first. A log whose first few channels have
@@ -404,6 +432,13 @@ def discover_new_channels(known_channel_ids, backoff=None, channel_filter=None):
             failures.append(f"channel listing for guild {guild_id}: {exc}")
             channels = []
 
+        described = retriever.describe_listed(guild_id, channels)
+        parent_id = None
+        if scope_id is not None and scope_id != str(guild_id):
+            logger.info(f"The log was taken for channel {scope_id} alone; only it and its threads are topped up")
+            channels = [c for c in channels if str(c.get("id")) == scope_id]
+            parent_id = scope_id
+
         # Names resolve to ids here, once, against the listing; every check after this is
         # an id test. A channel dropped here is never counted as new, never has its threads
         # listed, and lands in `excluded` so its counterpart already in the log goes too.
@@ -422,7 +457,8 @@ def discover_new_channels(known_channel_ids, backoff=None, channel_filter=None):
             if len(listable) != len(channels):
                 logger.info(f"Not listing threads for {len(channels) - len(listable)} channel(s) under access backoff")
 
-        threads, thread_failures = collect_threads(guild_id, listable)
+        threads, thread_failures = collect_threads(guild_id, listable, parent_id)
+        described.update(retriever.describe_listed(guild_id, threads=threads))
         # A thread under an excluded parent is dropped and its id added to `excluded`, so a
         # forum channel's posts follow it out whether they were new or already in the log.
         threads, dropped = exclude_module.filter_threads(threads, excluded)
@@ -432,7 +468,7 @@ def discover_new_channels(known_channel_ids, backoff=None, channel_filter=None):
 
         known = set(known_channel_ids)
         new = [cid for cid in dict.fromkeys(candidates) if cid not in known]
-        return Discovery(guild_id, new, failures, {t.id: t.last_message_id for t in threads if t.is_thread}, excluded)
+        return Discovery(guild_id, new, failures, {t.id: t.last_message_id for t in threads if t.is_thread}, excluded, described)
 
     logger.warning("Could not determine a guild from the log; topping up only what it covers")
     # No listing was read, so no name could be resolved; literal ids still apply in main.
@@ -649,7 +685,7 @@ def main():
     # from one that predates the log and has simply never had anything recorded.
     log_high_water = max(latest.values(), default=0)
 
-    discovery = discover_new_channels(list(latest), backoff, channel_filter)
+    discovery = discover_new_channels(list(latest), backoff, channel_filter, log_scope_id(args.logfile))
     guild_id, discovery_failures = discovery.guild_id, discovery.failures
 
     # Drop excluded channels that are already in the log. Discovery kept them out of
@@ -676,7 +712,6 @@ def main():
     for failure in discovery_failures:
         logger.warning(f"Discovery incomplete: {failure}")
 
-    guild_name = get_guild_name(guild_id) if guild_id else "topup"
     if args.append:
         # The default, because the log being its own state file only works if the state
         # actually advances. A separate file holds the new messages and nothing else, so
@@ -691,6 +726,7 @@ def main():
         ensure_trailing_newline(output_path)
         log_lock = lock_log(output_path, held=log_lock)
     else:
+        guild_name = get_guild_name(guild_id) if guild_id else "topup"
         output_path = log_filename("discord_topup", guild_id or "log", guild_name, retriever.jsonl_extension(args.no_zstd))
 
     writer_thread = threading.Thread(target=write_worker, args=[str(output_path)], daemon=True)
@@ -712,6 +748,7 @@ def main():
             schedule=schedule,
             threads=discovery.threads,
             recheck_threads=args.recheck_threads,
+            described=discovery.described,
         )
 
         # An estimate of zero means "unknown", not "nothing": a restricted search and an
