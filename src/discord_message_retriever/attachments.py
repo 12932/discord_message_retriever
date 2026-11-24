@@ -72,6 +72,7 @@ from loguru import logger
 from PIL import Image, ImageOps
 
 from discord_message_retriever import bounded, throttle
+from discord_message_retriever.cli import entry_point
 
 # Squoosh's "effort" slider counts the other way from Pillow's `speed`: effort 8 is
 # speed 2. Quality maps straight through. These are the settings validated by eye on
@@ -1741,6 +1742,7 @@ def _build_fetch_message():
     return retriever_module.get_message
 
 
+@entry_point
 def main():
     """Entry point for discord-attachment-rescue: fetch jobs saved by an earlier run."""
     parser = argparse.ArgumentParser(
@@ -1780,6 +1782,7 @@ def main():
     logger.info(f"Every job is settled; {args.jobfile} is no longer needed")
 
 
+@entry_point
 def compress_main():
     """Entry point for discord-attachment-compress: sweep the spool, whenever convenient.
 

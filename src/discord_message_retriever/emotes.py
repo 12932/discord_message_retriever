@@ -47,6 +47,7 @@ from alive_progress import alive_bar
 from loguru import logger
 
 from discord_message_retriever import bounded
+from discord_message_retriever.cli import entry_point
 from discord_message_retriever.logfile import iter_log
 
 EMOJI_CDN = "https://cdn.discordapp.com/emojis"
@@ -845,6 +846,7 @@ def scan_log_for_assets(path):
     return list(merged.values())
 
 
+@entry_point
 def main():
     """Entry point for discord-emote-download: pull every asset an existing log refers to.
 
