@@ -70,7 +70,7 @@ from dataclasses import dataclass
 import httpx
 from alive_progress import alive_bar
 from loguru import logger
-from PIL import Image
+from PIL import Image, ImageOps
 
 from discord_message_retriever import bounded
 
@@ -678,6 +678,8 @@ def _normalise(image):
     # Animated GIF and WebP land here too; frame 0 is the thumbnail we want.
     with contextlib.suppress(AttributeError, EOFError, ValueError):
         image.seek(0)
+    # The EXIF is dropped on save, so the rotation it asks for has to be done here.
+    ImageOps.exif_transpose(image, in_place=True)
 
     if image.mode.startswith("I;16"):
         # convert() clips rather than scales, which turns a 16-bit grey solid white.

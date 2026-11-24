@@ -607,6 +607,27 @@ def test_a_32_bit_image_is_kept_rather_than_clipped(mode, tmp_path, stub_downloa
     assert blob_for(payload, tmp_path / "att", attachments.sniff_extension(payload)).read_bytes() == payload
 
 
+def test_exif_orientation_is_applied_to_the_pixels(tmp_path, settings, stub_download):
+    """The tag is dropped with the rest of the EXIF, so the rotation it asks for must be done."""
+    buffer = io.BytesIO()
+    image = Image.new("RGB", (64, 32), "black")
+    image.paste("white", (0, 0, 32, 32))
+    exif = image.getexif()
+    exif[0x0112] = 6  # Orientation: rotate 90 degrees clockwise to display
+    image.save(buffer, format="JPEG", exif=exif)
+
+    single = job(filename="portrait.jpg")
+    stub_download({single["url"]: buffer.getvalue()})
+    fetch_and_settle(single, tmp_path / "att", settings)
+
+    with Image.open(blob_for(buffer.getvalue(), tmp_path / "att")) as out:
+        assert out.size == (32, 64)
+        # Clockwise, not merely turned: the stored left half ends up on top.
+        grey = out.convert("L")
+        assert grey.getpixel((16, 8)) > 200 > 50 > grey.getpixel((16, 56))
+        assert not dict(out.getexif())
+
+
 def test_animated_gif_becomes_a_single_frame(tmp_path, settings, stub_download):
     payload = make_animated_gif_bytes()
     single = job(filename="spin.gif")
