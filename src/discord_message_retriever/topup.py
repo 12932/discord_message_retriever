@@ -15,6 +15,7 @@ topping up from it in turn would re-read every quiet channel from its creation. 
 import argparse
 import contextlib
 import json
+import os
 import sys
 import threading
 import time
@@ -22,6 +23,11 @@ from typing import NamedTuple
 
 from alive_progress import alive_bar
 from loguru import logger
+
+try:
+    import fcntl
+except ImportError:  # Windows has no advisory locks, so overlapping runs go undetected there
+    fcntl = None
 
 from discord_message_retriever import attachments as attachments_module
 from discord_message_retriever import emotes as emotes_module
@@ -433,6 +439,34 @@ def discover_new_channels(known_channel_ids, backoff=None, channel_filter=None):
     return Discovery(None, [], [], {}, set(channel_filter.ids))
 
 
+def lock_log(path, held=None):
+    """Hold `path` for this run, or exit if another top-up already does.
+
+    Two runs appending to one log - a cron run overlapping a manual one - each read the
+    same cursors and then both append everything new, so every message lands twice and
+    both exit 0. Returns the open handle; the lock lasts exactly as long as it does.
+
+    `held` is the handle taken before a repair. A repair replaces the file, and the lock
+    stays with the old one, so it is taken again - unless the file is still the same.
+    """
+    if fcntl is None:
+        return None
+    try:
+        handle = open(path, "rb")  # noqa: SIM115 - held open for the life of the run
+    except OSError:
+        return None  # scan_log reports an unreadable log better than this could
+    if held is not None and os.path.samestat(os.fstat(held.fileno()), os.fstat(handle.fileno())):
+        handle.close()
+        return held
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.close()
+        logger.error(f"{path} is already being topped up by another run; wait for it to finish")
+        sys.exit(1)
+    return handle
+
+
 def soonest_wait(deferrals):
     """The nearest next-check among `deferrals`, in seconds.
 
@@ -600,6 +634,9 @@ def main():
     backoff = AccessBackoff.load(args.data_dir)
     schedule = ThreadSchedule.load(args.data_dir)
 
+    # Taken before the log is read, so the cursors below cannot go stale under another run.
+    log_lock = lock_log(args.logfile) if args.append else None
+
     # Streamed: only the per-channel high-water marks are kept, not the messages.
     total_logged, latest = scan_log(args.logfile)
     logger.info(f"Log holds {total_logged:,} messages across {len(latest)} channel(s)")
@@ -652,6 +689,7 @@ def main():
         # log, a torn final frame); appending straight onto it would lose the new messages.
         # The writer then keeps the log's own format, plain or zstd, whatever its name.
         ensure_trailing_newline(output_path)
+        log_lock = lock_log(output_path, held=log_lock)
     else:
         output_path = log_filename("discord_topup", guild_id or "log", guild_name, retriever.jsonl_extension(args.no_zstd))
 
@@ -716,6 +754,9 @@ def main():
         # slow run these exist to avoid.
         backoff.save()
         schedule.save()
+        # The writer has stopped, so nothing below touches the log.
+        if log_lock is not None:
+            log_lock.close()
     interrupted = not completed
 
     written = not retriever.writer_failed.is_set()

@@ -2,6 +2,7 @@
 
 import datetime
 import errno
+import fcntl
 import json
 import os
 import signal
@@ -1033,6 +1034,23 @@ def test_failed_discovery_makes_the_topup_exit_nonzero(monkeypatch, tmp_path):
     monkeypatch.setattr("sys.argv", ["prog", str(log)])
 
     assert run_topup() == 1
+
+
+def test_a_second_topup_of_the_same_log_refuses_to_run(topup_api, monkeypatch, tmp_path):
+    """Two runs appending to one log both read the same cursors and both append everything
+    new, so every message lands twice and both exit 0."""
+    log = write_log(tmp_path, LOGGED)
+    before = log.read_bytes()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["prog", str(log)])
+
+    with log.open("rb") as other_run:
+        fcntl.flock(other_run, fcntl.LOCK_EX)
+        assert run_topup() == 1
+        assert log.read_bytes() == before
+
+    assert run_topup() == 0, "the lock goes with the run that held it"
+    assert len(read_log_text(log).splitlines()) == len(LOGGED) + 30
 
 
 ATTACHMENT_JOB = {
