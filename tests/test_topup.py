@@ -1,8 +1,12 @@
 """Top-ups: fetch what is new, never re-fetch what is already logged."""
 
 import datetime
+import errno
 import json
+import os
+import signal
 import threading
+import time
 
 import httpx
 import pytest
@@ -1031,56 +1035,150 @@ def test_failed_discovery_makes_the_topup_exit_nonzero(monkeypatch, tmp_path):
     assert run_topup() == 1
 
 
+ATTACHMENT_JOB = {
+    "message_id": "1100",
+    "attachment_id": "77",
+    "url": "https://cdn.discordapp.com/attachments/100/77/pic.png",
+    "filename": "pic.png",
+    "size": 1,
+    "kind": "image",
+}
+
+
+def topup_cut_short(monkeypatch, tmp_path, cut_short):
+    """Run an appending top-up whose walk submits one attachment job, then calls `cut_short`."""
+    release = threading.Event()
+
+    def blocked_download(job, outdir, settings):
+        release.wait(timeout=10)
+        return job, attachments.STATUS_FAILED, "released after the run"
+
+    monkeypatch.setattr(attachments, "download_attachment", blocked_download)
+    monkeypatch.setattr(attachments, "DOWNLOAD_ABANDON_GRACE", 0.05)
+
+    def fake_topup_channel(channel_id, after_id, bar=None, pipeline=None, emote_pipeline=None):
+        pipeline.submit([ATTACHMENT_JOB])
+        cut_short()
+        return 0, "ok"
+
+    monkeypatch.setattr(topup, "topup_channel", fake_topup_channel)
+    install_topup_client(monkeypatch, paging_handler(list(LOGGED)))
+    log = write_log(tmp_path, LOGGED)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["prog", str(log), "--download-attachments"])
+
+    try:
+        return run_topup()
+    finally:
+        release.set()
+
+
+def rescued_jobs(tmp_path):
+    rescue = tmp_path / "attachments.rescue.jsonl"
+    return [json.loads(line) for line in rescue.read_text().splitlines()] if rescue.exists() else []
+
+
 def test_interrupted_topup_saves_attachment_jobs_for_rescue(monkeypatch, tmp_path):
     """--append moves the cursor past fetched messages; their URLs must survive a Ctrl-C.
 
     Without the rescue file this is the one unrecoverable loss in the design: no later
     top-up revisits those messages, and the CDN links expire within a day.
     """
-    job = {
-        "message_id": "1100",
-        "attachment_id": "77",
-        "url": "https://cdn.discordapp.com/attachments/100/77/pic.png",
-        "filename": "pic.png",
-        "size": 1,
-        "kind": "image",
-    }
-    release = threading.Event()
 
-    def blocked_download(job_, outdir, settings_):
-        # Keeps the job unresolved when the interrupt lands, which is exactly the
-        # state the rescue file exists to save.
-        release.wait(timeout=10)
-        return job_, attachments.STATUS_FAILED, "released after the run"
-
-    monkeypatch.setattr(attachments, "download_attachment", blocked_download)
-    monkeypatch.setattr(attachments, "DOWNLOAD_ABANDON_GRACE", 0.05)
-
-    def fake_topup_channel(channel_id, after_id, bar=None, pipeline=None, emote_pipeline=None):
-        pipeline.submit([job])
+    def ctrl_c():
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(topup, "topup_channel", fake_topup_channel)
+    assert topup_cut_short(monkeypatch, tmp_path, ctrl_c) == 130
+    assert rescued_jobs(tmp_path) == [ATTACHMENT_JOB]
 
-    pager = paging_handler(list(LOGGED))
 
-    def handler(request):
-        url = str(request.url)
-        if "/guilds/" in url and "/channels" not in url:
-            return httpx.Response(200, json={"name": "TestGuild"})
-        return pager(request)
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP])
+def test_a_terminated_topup_saves_attachment_jobs_for_rescue(monkeypatch, tmp_path, signum):
+    """`kill`, a systemd stop and a closed terminal take the Ctrl-C path.
 
-    install_topup_client(monkeypatch, handler)
-    log = write_log(tmp_path, LOGGED)
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr("sys.argv", ["prog", str(log), "--append", "--download-attachments"])
+    At their default disposition they ended the process without unwinding it: the log had
+    taken the messages and the cursor, and their attachment URLs were simply gone.
+    """
+    before = signal.getsignal(signum)
+
+    def terminated():
+        os.kill(os.getpid(), signum)
+        time.sleep(5)  # the handler interrupts this; reaching the end means it did not
 
     try:
-        assert run_topup() == 130
+        assert topup_cut_short(monkeypatch, tmp_path, terminated) == 130
     finally:
-        release.set()
-    rescue = tmp_path / "attachments.rescue.jsonl"
-    assert [json.loads(line) for line in rescue.read_text().splitlines()] == [job]
+        signal.signal(signum, before)
+    assert rescued_jobs(tmp_path) == [ATTACHMENT_JOB]
+
+
+def test_a_walk_that_dies_for_any_reason_saves_attachment_jobs_for_rescue(monkeypatch, tmp_path):
+    """Not only Ctrl-C: the token being revoked mid-run strands exactly the same URLs."""
+
+    def token_revoked():
+        raise retriever.DiscordAuthError("Discord rejected the token (HTTP 401)")
+
+    assert topup_cut_short(monkeypatch, tmp_path, token_revoked) == 1
+    assert rescued_jobs(tmp_path) == [ATTACHMENT_JOB]
+
+
+def test_a_rejected_token_fails_the_run_and_teaches_the_backoff_nothing(monkeypatch, tmp_path):
+    """A dead token used to read as every channel refusing us.
+
+    The run exited 0 with nothing fetched, and each repeat widened every channel's access
+    backoff, so a week of cron left the whole log deferred for a month - still skipping
+    everything after the token was fixed.
+    """
+    install_topup_client(monkeypatch, lambda request: httpx.Response(401))
+    log = write_log(tmp_path, LOGGED)
+    before = log.read_bytes()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["prog", str(log)])
+
+    assert run_topup() == 1
+    assert log.read_bytes() == before
+    assert not (tmp_path / ".data" / "channel_access.json").exists()
+
+
+def test_a_write_failure_at_close_fails_the_run(topup_api, monkeypatch, tmp_path, capsys):
+    """A small top-up's only real write is the one at close, so that is where a full disk shows.
+
+    It used to go unnoticed there: the summary said "Written to", the run exited 0, and
+    the log had not grown by a byte.
+    """
+
+    class FullDisk(logfile.LogWriter):
+        def close(self):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(logfile, "open_log_writer", FullDisk)
+    log = write_log(tmp_path, LOGGED)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["prog", str(log)])
+
+    assert run_topup() == 1
+    out = capsys.readouterr().out
+    assert "NOT written" in out
+    assert "Written to" not in out
+
+
+def test_nothing_more_is_fetched_once_the_writer_has_failed(topup_api, monkeypatch, tmp_path):
+    """With nowhere to put them, walking the rest of the guild only spends requests."""
+    walked = []
+    real = topup.iter_message_pages
+
+    def counting(channel_id, after_id, until_id=None):
+        walked.append(channel_id)
+        return real(channel_id, after_id, until_id)
+
+    monkeypatch.setattr(topup, "iter_message_pages", counting)
+    log = write_log(tmp_path, LOGGED)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["prog", str(log)])
+    retriever.writer_failed.set()
+
+    assert run_topup() == 1
+    assert walked == []
 
 
 # --- summary -------------------------------------------------------------------------

@@ -27,6 +27,7 @@ from discord_message_retriever import emotes as emotes_module
 from discord_message_retriever import exclude as exclude_module
 from discord_message_retriever import logfile as logfile_module
 from discord_message_retriever import throttle as throttle_module
+from discord_message_retriever.cli import entry_point
 
 # Constants
 DISCORD_API_ENDPOINT = "https://discord.com/api/v9"
@@ -57,7 +58,9 @@ TRANSPORT_ERRORS = (CurlError, httpx.RequestError)
 # Retry policy. Discord rate limits message listing aggressively, and a 429 or a
 # blip must never be mistaken for "this channel has no more messages".
 MAX_ATTEMPTS = 5
-ACCESS_DENIED_STATUS = {401, 403, 404}
+# Refusals about one channel. 401 is deliberately absent: it means the token itself was
+# rejected, which is DiscordAuthError and ends the run.
+ACCESS_DENIED_STATUS = {403, 404}
 BACKOFF_BASE = 1.5
 MAX_BACKOFF = 60.0
 # A wait the server explicitly asked for is trusted well past our own backoff cap -
@@ -161,6 +164,15 @@ class DiscordApiError(RuntimeError):
 
 class DiscordAccessError(DiscordApiError):
     """Discord refused the request outright (missing permissions, or gone)."""
+
+
+class DiscordAuthError(Exception):
+    """Discord rejected the token itself (HTTP 401).
+
+    Not a DiscordApiError, so none of the per-channel handlers can swallow it: a dead
+    token read as "no access to this channel" let a top-up exit 0 having fetched nothing
+    and put every channel on a month-long access backoff.
+    """
 
 
 def get_auth_token():
@@ -303,8 +315,9 @@ def request_api_data(url):
     """GET `url`, retrying rate limits and transient failures.
 
     Returns the decoded JSON body. Raises DiscordAccessError if Discord refuses the
-    request, or DiscordApiError if it could not be completed. Never returns None, so
-    callers cannot mistake a failed request for an empty result.
+    request, DiscordAuthError if it rejects the token, or DiscordApiError if the request
+    could not be completed. Never returns None, so callers cannot mistake a failed
+    request for an empty result.
     """
     last_error = None
 
@@ -321,6 +334,8 @@ def request_api_data(url):
             # Feed the outcome back before anything else, so a 429 widens this route's
             # spacing and a success lets it ease off - see throttle.AdaptiveThrottle.
             THROTTLE.observe(url, response.status_code, response.headers)
+            if response.status_code == 401:
+                raise DiscordAuthError(f"Discord rejected the token (HTTP 401 for {url})")
             if response.status_code in ACCESS_DENIED_STATUS:
                 raise DiscordAccessError(f"HTTP {response.status_code} for {url}")
             if not is_retryable_status(response.status_code):
@@ -606,7 +621,9 @@ def get_message(channel_id, message_id):
         return request_api_data(f"{DISCORD_API_ENDPOINT}/channels/{channel_id}/messages/{message_id}")
     except DiscordAccessError:
         return None
-    except DiscordApiError as exc:
+    except (DiscordApiError, DiscordAuthError) as exc:
+        # Called from download worker threads, where a rejected token must cost this one
+        # refresh rather than escape as an exception nobody is positioned to catch.
         logger.warning(f"Could not refresh message {message_id}: {exc}")
         return None
 
@@ -799,17 +816,21 @@ def write_worker(filename):
                     # Deliberately outlives this block; closed in the finally below.
                     outfile = logfile_module.open_log_writer(filename)
                 outfile.write_line(msg_to_write)
-            except OSError as exc:
+            except Exception as exc:
                 logger.error(f"Write worker failed on {filename}, discarding output: {exc}")
                 failed = True
                 writer_failed.set()
-            except Exception as exc:
-                logger.error(f"Error in write worker: {exc}")
             finally:
                 write_queue.task_done()
     finally:
         if outfile is not None:
-            outfile.close()
+            # A short run's only real write is this one - a zstd frame ends every 1,000
+            # lines and plain text sits in a buffer - so a full disk first shows here.
+            try:
+                outfile.close()
+            except Exception as exc:
+                logger.error(f"Could not finish writing {filename}: {exc}")
+                writer_failed.set()
 
 
 def stop_writer(writer_thread):
@@ -818,6 +839,7 @@ def stop_writer(writer_thread):
     writer_thread.join(timeout=30)
     if writer_thread.is_alive():
         logger.error("Write worker did not shut down in 30s; output may be incomplete")
+        writer_failed.set()
 
 
 def merge_sort_key(line):
@@ -1054,6 +1076,154 @@ def fetch_messages(
     return True
 
 
+def build_pools(args):
+    """(attachment pool, emote pool) for a walk, each None when not wanted.
+
+    Attachment downloads run in the background while messages are fetched: the signed CDN
+    URLs in each page expire within about a day, so they are spent as they arrive, and the
+    CPU-heavy AVIF encoding is a separate, local-only phase after the walk.
+
+    Emotes and stickers ride along for tidiness rather than urgency: their CDN links carry
+    no signature and never expire, so an interrupt loses nothing and `discord-emote-download`
+    can redo the work from the log. That pool is on by default because it costs nothing
+    until it is handed an emote it does not already have.
+    """
+    pipeline = None
+    if args.download_attachments:
+        pipeline = attachments_module.DownloadPool(args.attachment_dir, attachments_module.settings_from_args(args))
+    emote_pipeline = None
+    if args.download_emotes:
+        emote_pipeline = emotes_module.EmotePool(
+            args.emote_dir,
+            args.sticker_dir,
+            emotes_module.settings_from_args(args),
+            workers=args.emote_workers,
+        )
+    return pipeline, emote_pipeline
+
+
+def stop_walk(writer_thread, pipeline, completed):
+    """What has to happen however the walk ended - belongs in the caller's `finally`.
+
+    A walk that did not complete (Ctrl-C, SIGTERM, a rejected token, a bug) abandons the
+    attachment pool first: that writes the rescue file, and those URLs are live now and
+    dead within a day, so they are saved before anything that can block or be interrupted
+    again. Then the writer is flushed.
+    """
+    try:
+        if not completed and pipeline is not None:
+            pipeline.abandon()
+    finally:
+        stop_writer(writer_thread)
+
+
+def wind_down_pools(args, pipeline, emote_pipeline, interrupted, source, before_compress=None):
+    """Settle both pools after the walk and run the compress phase.
+
+    Returns (interrupted, download_counts, compress_counts, emote_counts). `interrupted`
+    says the walk was cut short, in which case stop_walk has already abandoned the
+    attachment pool; it comes back True if this was interrupted instead. `source` words
+    the nothing-found lines ("retrieved" or "new"). `before_compress(settings)` runs just
+    ahead of the local sweep, which is where the top-up hangs its spot phase.
+    """
+    download_counts = Counter()
+    compress_counts = Counter()
+    if pipeline is not None:
+        try:
+            if not interrupted:
+                pipeline.finish()
+        except KeyboardInterrupt:
+            interrupted = True
+            logger.warning("Interrupted while downloads were draining")
+            pipeline.abandon()
+        finally:
+            pipeline.close()
+
+        download_counts = pipeline.counts
+        if pipeline.submitted or pipeline.seen:
+            logger.info(f"Attachment downloads: {attachments_module.summarise(download_counts)}")
+        else:
+            logger.info(f"No attachments found in the {source} messages")
+
+        # Compression is local-only and deadline-free, so an interrupt there loses nothing.
+        if not interrupted and not args.defer_compression:
+            settings = attachments_module.settings_from_args(args)
+            try:
+                if before_compress is not None:
+                    before_compress(settings)
+                compress_counts = attachments_module.run_compress_phase(args.attachment_dir, settings)
+            except KeyboardInterrupt:
+                interrupted = True
+                logger.warning("Compression interrupted - nothing is lost; resume any time with `discord-attachment-compress`")
+            else:
+                if compress_counts:
+                    logger.info(f"Attachment compression: {attachments_module.summarise(compress_counts)}")
+
+        remaining_spool = attachments_module.spooled_files(args.attachment_dir)
+        if remaining_spool:
+            logger.info(
+                f"{len(remaining_spool)} downloaded attachment(s) await compression; run "
+                f"`discord-attachment-compress` whenever convenient - the bytes are local, "
+                f"so there is no deadline"
+            )
+
+    emote_counts = Counter()
+    if emote_pipeline is not None:
+        try:
+            # No abandon() to mirror: an interrupt here strands no URL, so the tail is
+            # simply dropped and close() tallies whatever already landed. Anything missed
+            # is still in the log, and `discord-emote-download` will pick it up.
+            if not interrupted:
+                emote_pipeline.finish()
+        except KeyboardInterrupt:
+            interrupted = True
+            logger.warning("Interrupted while emote downloads were draining - nothing is lost")
+        finally:
+            emote_pipeline.close()
+
+        emote_counts = emote_pipeline.counts
+        if emote_pipeline.submitted or emote_pipeline.seen:
+            logger.info(f"Emotes and stickers: {emotes_module.summarise(emote_counts)}")
+        else:
+            logger.info(f"No emotes or stickers found in the {source} messages")
+
+    return interrupted, download_counts, compress_counts, emote_counts
+
+
+def exit_on_pool_failures(pipeline, download_counts, compress_counts, emote_counts):
+    """Exit 1 if any download or encode failed, saying how to retry it."""
+    failed = download_counts[attachments_module.STATUS_FAILED]
+    if failed:
+        # Not "re-run": a top-up's cursor has already moved past these messages, so a
+        # re-run would never see their URLs again. The failures file is what retries them.
+        logger.error(
+            f"{failed} attachment download(s) failed. Retry them soon with "
+            f"`discord-attachment-rescue {pipeline.failures_path()}` - CDN links expire "
+            "about a day after they are issued."
+        )
+        sys.exit(1)
+
+    if compress_counts[attachments_module.STATUS_FAILED]:
+        logger.error(
+            f"{compress_counts[attachments_module.STATUS_FAILED]} attachment(s) would not "
+            "compress and stay spooled; retry with `discord-attachment-compress` - no "
+            "deadline, the bytes are local."
+        )
+        sys.exit(1)
+
+    # Only STATUS_FAILED reaches here. A deleted emote (unavailable) or an unrecognised
+    # sticker format would answer the same on every future run, so failing the run for
+    # them would be an exit code nobody could ever clear.
+    if emote_counts[emotes_module.STATUS_FAILED]:
+        logger.error(
+            f"{emote_counts[emotes_module.STATUS_FAILED]} emote/sticker download(s) failed. "
+            "Re-run whenever suits, or point `discord-emote-download` at the log - these "
+            "URLs never expire, so nothing was lost."
+        )
+        sys.exit(1)
+
+
+@entry_point
 def main():
     global HTTPX_CLIENT
 
@@ -1169,29 +1339,7 @@ def main():
     writer_thread = threading.Thread(target=write_worker, args=[filename], daemon=True)
     writer_thread.start()
 
-    # Downloads run in the background while messages are fetched: the signed CDN URLs in
-    # each page expire within about a day, so they are spent as they arrive. The
-    # CPU-heavy AVIF encoding is a separate, local-only phase after the walk.
-    pipeline = None
-    if args.download_attachments:
-        pipeline = attachments_module.DownloadPool(args.attachment_dir, attachments_module.settings_from_args(args))
-
-    # Emotes and stickers ride along with the walk for tidiness rather than urgency: their
-    # CDN links carry no signature and never expire, so an interrupt here loses nothing
-    # and `discord-emote-download` can always redo the work from the log afterwards.
-    #
-    # On unless --no-download-emotes says otherwise, unlike the attachment pool above.
-    # The pool costs nothing until it is handed an emote it does not already have, so a
-    # run of a guild with no custom emotes never creates a directory, a client or a
-    # thread - which is what makes defaulting this on free rather than presumptuous.
-    emote_pipeline = None
-    if args.download_emotes:
-        emote_pipeline = emotes_module.EmotePool(
-            args.emote_dir,
-            args.sticker_dir,
-            emotes_module.settings_from_args(args),
-            workers=args.emote_workers,
-        )
+    pipeline, emote_pipeline = build_pools(args)
 
     # Text lines from a multi-channel run are buffered in memory and merged into one
     # chronologically sorted file. JSON is not: a guild's worth of it will not fit in
@@ -1202,9 +1350,11 @@ def main():
         logger.info(f"Writing all channels to {filename} (per-channel order, not merged)")
 
     truncated_channels = []
-    interrupted = False
+    completed = False
     try:
         for channel_id in channel_ids:
+            if writer_failed.is_set():
+                break  # nothing fetched from here on could be kept
             if not fetch_messages(
                 channel_id,
                 is_json_format,
@@ -1214,11 +1364,12 @@ def main():
                 emote_pipeline=emote_pipeline,
             ):
                 truncated_channels.append(channel_id)
+        completed = True
     except KeyboardInterrupt:
-        interrupted = True
-        logger.info("Exiting because of CTRL-C - flushing buffered messages first")
+        logger.info("Interrupted - flushing buffered messages first")
     finally:
-        stop_writer(writer_thread)
+        stop_walk(writer_thread, pipeline, completed)
+    interrupted = not completed
 
     # The writer opens lazily, so the file exists only if something was actually written.
     if os.path.exists(filename):
@@ -1255,73 +1406,14 @@ def main():
             written_paths.append(fallback)
 
     # The downloads have been running alongside the walk, so what is left is only the
-    # tail still in flight. On a Ctrl-C the queued work is cancelled and everything
-    # unresolved is saved for discord-attachment-rescue: those URLs are live now and
-    # dead within a day. Compression is local-only and deadline-free, so an interrupt
-    # there loses nothing - the spool is picked up by discord-attachment-compress.
-    download_counts = Counter()
-    compress_counts = Counter()
-    if pipeline is not None:
-        try:
-            if interrupted:
-                pipeline.abandon()
-            else:
-                pipeline.finish()
-        except KeyboardInterrupt:
-            interrupted = True
-            logger.warning("Interrupted while downloads were draining")
-            pipeline.abandon()
-        finally:
-            pipeline.close()
-
-        download_counts = pipeline.counts
-        if pipeline.submitted or pipeline.seen:
-            logger.info(f"Attachment downloads: {attachments_module.summarise(download_counts)}")
-        else:
-            logger.info("No attachments found in the retrieved messages")
-
-        if not interrupted and not args.defer_compression:
-            try:
-                compress_counts = attachments_module.run_compress_phase(args.attachment_dir, attachments_module.settings_from_args(args))
-            except KeyboardInterrupt:
-                interrupted = True
-                logger.warning("Compression interrupted - nothing is lost; resume any time with `discord-attachment-compress`")
-            else:
-                if compress_counts:
-                    logger.info(f"Attachment compression: {attachments_module.summarise(compress_counts)}")
-
-        remaining_spool = attachments_module.spooled_files(args.attachment_dir)
-        if remaining_spool:
-            logger.info(
-                f"{len(remaining_spool)} downloaded attachment(s) await compression; run "
-                f"`discord-attachment-compress` whenever convenient - the bytes are local, "
-                f"so there is no deadline"
-            )
-        if os.path.isdir(args.attachment_dir):
-            written_paths.append(args.attachment_dir)
-
-    emote_counts = Counter()
+    # tail still in flight.
+    interrupted, download_counts, compress_counts, emote_counts = wind_down_pools(
+        args, pipeline, emote_pipeline, interrupted, source="retrieved"
+    )
+    if pipeline is not None and os.path.isdir(args.attachment_dir):
+        written_paths.append(args.attachment_dir)
     if emote_pipeline is not None:
-        try:
-            # No abandon() to mirror: an interrupt here strands no URL, so the tail is
-            # simply dropped and close() tallies whatever already landed. Anything missed
-            # is still in the log, and `discord-emote-download` will pick it up.
-            if not interrupted:
-                emote_pipeline.finish()
-        except KeyboardInterrupt:
-            interrupted = True
-            logger.warning("Interrupted while emote downloads were draining - nothing is lost")
-        finally:
-            emote_pipeline.close()
-
-        emote_counts = emote_pipeline.counts
-        if emote_pipeline.submitted or emote_pipeline.seen:
-            logger.info(f"Emotes and stickers: {emotes_module.summarise(emote_counts)}")
-        else:
-            logger.info("No emotes or stickers found in the retrieved messages")
-        for directory in (args.emote_dir, args.sticker_dir):
-            if os.path.isdir(directory):
-                written_paths.append(directory)
+        written_paths += [d for d in (args.emote_dir, args.sticker_dir) if os.path.isdir(d)]
 
     if writer_failed.is_set():
         logger.error(f"Output was NOT written: the writer could not use {filename}")
@@ -1335,31 +1427,7 @@ def main():
         logger.warning("Interrupted - output is incomplete")
         sys.exit(130)
 
-    if download_counts[attachments_module.STATUS_FAILED]:
-        logger.error(
-            f"{download_counts[attachments_module.STATUS_FAILED]} attachment download(s) failed. "
-            "Re-run soon to retry them - CDN links expire about a day after they are issued."
-        )
-        sys.exit(1)
-
-    if compress_counts[attachments_module.STATUS_FAILED]:
-        logger.error(
-            f"{compress_counts[attachments_module.STATUS_FAILED]} attachment(s) would not "
-            "compress and stay spooled; retry with `discord-attachment-compress` - no "
-            "deadline, the bytes are local."
-        )
-        sys.exit(1)
-
-    # Only STATUS_FAILED reaches here. A deleted emote (unavailable) or an unrecognised
-    # sticker format would answer the same on every future run, so failing the run for
-    # them would be an exit code nobody could ever clear.
-    if emote_counts[emotes_module.STATUS_FAILED]:
-        logger.error(
-            f"{emote_counts[emotes_module.STATUS_FAILED]} emote/sticker download(s) failed. "
-            "Re-run whenever suits, or point `discord-emote-download` at the log - these "
-            "URLs never expire, so nothing was lost."
-        )
-        sys.exit(1)
+    exit_on_pool_failures(pipeline, download_counts, compress_counts, emote_counts)
 
     if truncated_channels:
         logger.error(

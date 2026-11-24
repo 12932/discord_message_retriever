@@ -18,7 +18,6 @@ import json
 import sys
 import threading
 import time
-from collections import Counter
 from typing import NamedTuple
 
 from alive_progress import alive_bar
@@ -30,6 +29,7 @@ from discord_message_retriever import exclude as exclude_module
 from discord_message_retriever import retriever
 from discord_message_retriever import spot as spot_module
 from discord_message_retriever.backoff import DEFAULT_DATA_DIR, AccessBackoff, format_delay
+from discord_message_retriever.cli import entry_point
 from discord_message_retriever.dormancy import ThreadSchedule
 from discord_message_retriever.logfile import ensure_trailing_newline, scan_log
 from discord_message_retriever.retriever import (
@@ -46,7 +46,6 @@ from discord_message_retriever.retriever import (
     iter_message_pages,
     log_filename,
     message_channel_ids,
-    stop_writer,
     write_worker,
 )
 
@@ -129,6 +128,8 @@ def topup_channel(channel_id, after_id, bar=None, pipeline=None, emote_pipeline=
     count = 0
     try:
         for page in iter_message_pages(channel_id, after_id):
+            if retriever.writer_failed.is_set():
+                return count, "truncated"  # nothing fetched from here on could be kept
             for message in page:
                 # Written first, submitted second: the writer queue never blocks and the
                 # pipeline can, so anything being fetched is already in the log.
@@ -467,7 +468,7 @@ def absence_note(channel_id, log_high_water, thread_ids):
     return "no messages logged"
 
 
-def build_summary(results, total_new, output_path, deferred=(), appending=False):
+def build_summary(results, total_new, output_path, deferred=(), appending=False, written=True):
     """Human-readable wrap-up, ordered by how much each channel gained.
 
     `deferred` is the Deferrals for targets this run did not ask about, reported by
@@ -515,7 +516,9 @@ def build_summary(results, total_new, output_path, deferred=(), appending=False)
         out.append("    override the schedule with --recheck-threads")
     if incomplete:
         out.append(f"  {len(incomplete)} channel(s) INCOMPLETE - re-run to finish them")
-    if total_new:
+    if total_new and not written:
+        out.append(f"  NOT written: the writer could not use {output_path}")
+    elif total_new:
         out.append(f"  Written to: {output_path}")
     elif appending:
         # When appending, the "file" is the caller's own log, which very much exists.
@@ -526,6 +529,7 @@ def build_summary(results, total_new, output_path, deferred=(), appending=False)
     return out
 
 
+@entry_point
 def main():
     parser = argparse.ArgumentParser(description="Fetch Discord messages posted since an existing JSONL log was taken.")
     parser.add_argument("logfile", help="Existing log to top up from, and to grow in place: plain .jsonl or zstd .jsonl.zst")
@@ -654,31 +658,12 @@ def main():
     writer_thread = threading.Thread(target=write_worker, args=[str(output_path)], daemon=True)
     writer_thread.start()
 
-    # Downloads run in the background while messages are fetched, exactly as in the
-    # retriever - the URLs these pages return are freshly signed and short-lived.
-    pipeline = None
-    if args.download_attachments:
-        pipeline = attachments_module.DownloadPool(args.attachment_dir, attachments_module.settings_from_args(args))
-
-    # Unlike the attachment pipeline above, this one is under no time pressure at all -
-    # see topup_channel - and it is on by default. A top-up is the case that most wants
-    # it: it sees only the handful of messages posted since last time, so the emotes in
-    # them are nearly all already on disk from earlier runs and answered by one dict
-    # lookup each, and the few genuinely new ones are exactly what a growing archive
-    # would otherwise be quietly missing.
-    emote_pipeline = None
-    if args.download_emotes:
-        emote_pipeline = emotes_module.EmotePool(
-            args.emote_dir,
-            args.sticker_dir,
-            emotes_module.settings_from_args(args),
-            workers=args.emote_workers,
-        )
+    pipeline, emote_pipeline = retriever.build_pools(args)
 
     results = []
     total_new = 0
     deferred = []
-    interrupted = False
+    completed = False
     try:
         # Inside the try: on a large guild planning is the long serial stretch, and a
         # Ctrl-C during it must still save what the backoff learned and print a summary.
@@ -700,6 +685,8 @@ def main():
             emote_pipeline.report_to(bar, text=pipeline is None) if emote_pipeline else contextlib.nullcontext(),
         ):
             for channel_id, after_id, note, name in plan:
+                if retriever.writer_failed.is_set():
+                    break
                 count, status = topup_channel(channel_id, after_id, bar, pipeline=pipeline, emote_pipeline=emote_pipeline)
                 results.append((name, channel_id, count, status, note))
                 total_new += count
@@ -716,113 +703,42 @@ def main():
                     # strength of a rate limit is how a delay becomes a loss.
                     if channel_id in discovery.threads:
                         schedule.record_check(channel_id)
+        completed = True
     except KeyboardInterrupt:
-        interrupted = True
-        logger.info("Exiting because of CTRL-C - flushing what was already fetched")
+        logger.info("Interrupted - flushing what was already fetched")
     finally:
-        stop_writer(writer_thread)
+        # However the walk ended. The log has already taken these messages and the cursor
+        # with them, so no later top-up will see their attachment URLs again: an unfinished
+        # walk saves the unresolved ones for discord-attachment-rescue before anything else.
+        retriever.stop_walk(writer_thread, pipeline, completed)
         # Saved even on an interrupt: what we learned about access and about which
         # threads are up to date is still true, and re-learning it is what costs the
         # slow run these exist to avoid.
         backoff.save()
         schedule.save()
+    interrupted = not completed
 
-    print("\n".join(build_summary(results, total_new, output_path, deferred, appending=args.append)))
+    written = not retriever.writer_failed.is_set()
+    print("\n".join(build_summary(results, total_new, output_path, deferred, appending=args.append, written=written)))
 
-    # The downloads ran alongside the fetch; only the in-flight tail is left. On an
-    # interrupt the unresolved jobs are saved instead of dropped - the log has already
-    # taken their messages and the cursor with them, so no later top-up will ever see
-    # these URLs again, and dropping them here would lose the attachments for good.
-    download_counts = Counter()
-    compress_counts = Counter()
-    if pipeline is not None:
-        try:
-            if interrupted:
-                pipeline.abandon()
-            else:
-                pipeline.finish()
-        except KeyboardInterrupt:
-            interrupted = True
-            logger.warning("Interrupted while downloads were draining")
-            pipeline.abandon()
-        finally:
-            pipeline.close()
+    def spot_phase(settings):
+        # The spool can hold leftovers from earlier runs as well as this one's, so the spot
+        # phase looks for URLs in the log being topped up and, with --no-append, in the
+        # snapshot just written. The writer has stopped by now, so both are complete on
+        # disk. The top-up's own Discord session is live, so expired URLs can be re-signed.
+        spot_logs = list(dict.fromkeys([str(args.logfile), str(output_path)]))
+        spot_module.run_best_effort(args.attachment_dir, settings, args, spot_logs, fetch_message=retriever.get_message)
 
-        download_counts = pipeline.counts
-        if pipeline.submitted or pipeline.seen:
-            logger.info(f"Attachment downloads: {attachments_module.summarise(download_counts)}")
-        else:
-            logger.info("No attachments found in the new messages")
-
-        if not interrupted and not args.defer_compression:
-            try:
-                settings = attachments_module.settings_from_args(args)
-                # The spool can hold leftovers from earlier runs as well as this one's, so
-                # the spot phase looks for URLs in the log being topped up and, with
-                # --no-append, in the snapshot just written. The writer has stopped by now,
-                # so both are complete on disk.
-                spot_logs = list(dict.fromkeys([str(args.logfile), str(output_path)]))
-                # The top-up's own Discord session is live, so expired URLs can be re-signed.
-                spot_module.run_best_effort(args.attachment_dir, settings, args, spot_logs, fetch_message=retriever.get_message)
-                compress_counts = attachments_module.run_compress_phase(args.attachment_dir, settings)
-            except KeyboardInterrupt:
-                interrupted = True
-                logger.warning("Compression interrupted - nothing is lost; resume any time with `discord-attachment-compress`")
-            else:
-                if compress_counts:
-                    logger.info(f"Attachment compression: {attachments_module.summarise(compress_counts)}")
-
-        remaining_spool = attachments_module.spooled_files(args.attachment_dir)
-        if remaining_spool:
-            logger.info(
-                f"{len(remaining_spool)} downloaded attachment(s) await compression; run "
-                f"`discord-attachment-compress` whenever convenient - the bytes are local, "
-                f"so there is no deadline"
-            )
-
-    emote_counts = Counter()
-    if emote_pipeline is not None:
-        try:
-            # No abandon() to mirror: nothing here can be stranded by an interrupt.
-            if not interrupted:
-                emote_pipeline.finish()
-        except KeyboardInterrupt:
-            interrupted = True
-            logger.warning("Interrupted while emote downloads were draining - nothing is lost")
-        finally:
-            emote_pipeline.close()
-
-        emote_counts = emote_pipeline.counts
-        if emote_pipeline.submitted or emote_pipeline.seen:
-            logger.info(f"Emotes and stickers: {emotes_module.summarise(emote_counts)}")
-        else:
-            logger.info("No emotes or stickers found in the new messages")
+    interrupted, download_counts, compress_counts, emote_counts = retriever.wind_down_pools(
+        args, pipeline, emote_pipeline, interrupted, source="new", before_compress=spot_phase
+    )
 
     if retriever.writer_failed.is_set():
         logger.error(f"Output was NOT written: the writer could not use {output_path}")
         sys.exit(1)
     if interrupted:
         sys.exit(130)
-    if download_counts[attachments_module.STATUS_FAILED]:
-        logger.error(
-            f"{download_counts[attachments_module.STATUS_FAILED]} attachment download(s) failed. "
-            "Re-run soon to retry them - CDN links expire about a day after they are issued."
-        )
-        sys.exit(1)
-    if compress_counts[attachments_module.STATUS_FAILED]:
-        logger.error(
-            f"{compress_counts[attachments_module.STATUS_FAILED]} attachment(s) would not "
-            "compress and stay spooled; retry with `discord-attachment-compress`."
-        )
-        sys.exit(1)
-    # Only STATUS_FAILED: a deleted emote or an unknown sticker format answers the same
-    # on every re-run, so failing for those would be an exit nobody could clear.
-    if emote_counts[emotes_module.STATUS_FAILED]:
-        logger.error(
-            f"{emote_counts[emotes_module.STATUS_FAILED]} emote/sticker download(s) failed. "
-            "Re-run whenever suits, or point `discord-emote-download` at the log."
-        )
-        sys.exit(1)
+    retriever.exit_on_pool_failures(pipeline, download_counts, compress_counts, emote_counts)
     if any(status == "truncated" for _, _, _, status, _ in results):
         logger.error("Some channels are incomplete; re-run to finish them")
         sys.exit(1)

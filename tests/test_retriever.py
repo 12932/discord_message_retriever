@@ -62,7 +62,29 @@ def test_server_advice_is_still_bounded():
     assert retriever.retry_delay(response, attempt=1) == retriever.MAX_SERVER_DELAY
 
 
-@pytest.mark.parametrize("status", [401, 403, 404])
+def test_a_rejected_token_is_not_a_channel_refusal(mock_api):
+    """401 means the token is dead, for every channel at once.
+
+    Read as "no access to this channel" it let a top-up exit 0 having fetched nothing and
+    put every channel on the access backoff, so it must not be a DiscordApiError at all:
+    nothing that handles one channel's failure may swallow it.
+    """
+    attempts = {"n": 0}
+
+    def handler(request):
+        attempts["n"] += 1
+        return httpx.Response(401)
+
+    mock_api(handler)
+    with pytest.raises(retriever.DiscordAuthError) as caught:
+        retriever.request_api_data("https://discord.com/api/v9/x")
+    assert not isinstance(caught.value, retriever.DiscordApiError)
+    assert attempts["n"] == 1
+    with pytest.raises(retriever.DiscordAuthError):
+        retriever.get_api_data("https://discord.com/api/v9/x")
+
+
+@pytest.mark.parametrize("status", [403, 404])
 def test_access_errors_are_not_retried(mock_api, status):
     attempts = {"n": 0}
 
