@@ -32,7 +32,7 @@ DISCORD_TOKEN=your-token-here
 ```
 
 That file is gitignored, so the token is never committed, and every tool reads it - the
-retriever, top-ups, the differ, rescues and the deleter - so no command needs a prefix. It also holds
+retriever, DM backups, top-ups, the differ, rescues and the deleter - so no command needs a prefix. It also holds
 the AWS key for [`--spot`](#encoding-on-an-ec2-spot-instance). A `DISCORD_TOKEN` set in
 the environment still takes precedence, for a one-off run with a different account:
 
@@ -45,7 +45,7 @@ export DISCORD_TOKEN='another-token'   # overrides .env for this shell only
 ```sh
 uv run discord-message-retriever <id> <json|txt> <guild|channel|dm> \
   [--after TIME] [--output-dir DIR] [--no-zstd] [--download-attachments] \
-  [--no-download-emotes] [--exclude-channel ID] [--exclude-name TEXT]
+  [--no-download-emotes] [--no-download-avatars] [--exclude-channel ID] [--exclude-name TEXT]
 ```
 
 `--after` takes any of three forms:
