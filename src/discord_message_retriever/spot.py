@@ -35,6 +35,7 @@ boto3 and cryptography are needed only here, so they are an optional extra:
 import datetime as dt
 import io
 import json
+import math
 import os
 import re
 import secrets
@@ -72,6 +73,14 @@ RUN_DEADLINE_SECONDS = (FAILSAFE_MINUTES - 5) * 60
 # A URL must stay valid at least this long to be worth handing to the instance.
 URL_MARGIN_SECONDS = 3600
 POLL_SECONDS = 2
+# The instance holds every image it downloads plus what it encodes, on one gp3 volume. Base
+# covers Debian, uv, Python and the project environment; the rest is sized to the run (the
+# spooled originals, plus half again for the AVIFs and slack). gp3's default 125 MB/s would
+# cap a 30 Gbps download at a fraction of that, so the volume gets gp3's maximum speed.
+BASE_DISK_GIB = 16
+DISK_IOPS, DISK_THROUGHPUT_MBPS = 16000, 1000
+# How often a wait with no progress bar says what it is still waiting on.
+REPORT_SECONDS = 5
 PULL_THREADS = 12
 # What a manifest entry must look like before it is allowed anywhere near the store.
 BLOB_NAME = re.compile(r"^([0-9a-f]{2})/([0-9a-f]{64})(\.[a-z0-9]{1,10})$")
@@ -219,6 +228,22 @@ def pinned_context(cert_pem):
     return context
 
 
+# Network tuning for the instance's downloads. Written as 99-network.conf: sysctl --system
+# applies files in name order, and Debian's 50-default.conf sets default_qdisc=fq_codel. A single socket's buffer is an int in the
+# kernel, so 2 GiB - 1 is the most one connection can have; the 10 GiB goes on tcp_mem, the
+# total every TCP buffer together may use (in 4 KiB pages: 5, 7.5 and 10 GiB - the points
+# where the kernel starts reclaiming, and the hard cap). c8a.16xlarge has 128 GiB of RAM.
+NETWORK_SYSCTLS = """\
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+net.core.rmem_max = 2147483647
+net.core.wmem_max = 2147483647
+net.ipv4.tcp_rmem = 4096 131072 2147483647
+net.ipv4.tcp_wmem = 4096 65536 2147483647
+net.ipv4.tcp_mem = 1310720 1966080 2621440
+"""
+
+
 def render_user_data(cert_pem, key_pem, secret):
     """The instance's boot script: install uv, start the worker under gunicorn over TLS.
 
@@ -232,6 +257,13 @@ def render_user_data(cert_pem, key_pem, secret):
     worker = resources.files(__package__).joinpath("spot_worker.py").read_text(encoding="utf-8")
     script = f"""#!/bin/bash
 shutdown -h +{FAILSAFE_MINUTES} >/dev/null 2>&1 &
+cat > /etc/sysctl.d/99-network.conf <<'SYSCTL_EOF'
+{NETWORK_SYSCTLS}SYSCTL_EOF
+modprobe tcp_bbr 2>/dev/null
+sysctl --system >/dev/null 2>&1
+# default_qdisc only reaches queues created from now on; rebuilding the root mq recreates
+# each NIC queue's child qdisc, so they come back as fq.
+for dev in $(ls /sys/class/net); do [ "$dev" = lo ] || tc qdisc replace dev "$dev" root mq 2>/dev/null; done
 export HOME=/root
 mkdir -p /opt/worker && cd /opt/worker
 cat > cert.pem <<'PEM_EOF'
@@ -373,7 +405,7 @@ def latest_debian_ami(ec2, arch):
     return max(images, key=lambda image: image["CreationDate"])["ImageId"]
 
 
-def launch(ec2, instance_type, max_price, sg, user_data):
+def launch(ec2, instance_type, max_price, sg, user_data, disk_gib=BASE_DISK_GIB):
     """Launch one Spot instance in the cheapest zone that will take it. Returns (instance_id, info)."""
     described = ec2.describe_instance_types(InstanceTypes=[instance_type])["InstanceTypes"][0]
     arch, vcpus = described["ProcessorInfo"]["SupportedArchitectures"][0], described["VCpuInfo"]["DefaultVCpus"]
@@ -406,11 +438,28 @@ def launch(ec2, instance_type, max_price, sg, user_data):
                 MetadataOptions={"HttpTokens": "required"},
                 InstanceMarketOptions={"MarketType": "spot", "SpotOptions": {"MaxPrice": str(max_price), "SpotInstanceType": "one-time"}},
                 BlockDeviceMappings=[
-                    {"DeviceName": "/dev/xvda", "Ebs": {"VolumeSize": 8, "VolumeType": "gp3", "DeleteOnTermination": True}}
+                    {
+                        "DeviceName": "/dev/xvda",
+                        "Ebs": {
+                            "VolumeSize": disk_gib,
+                            "VolumeType": "gp3",
+                            "Iops": DISK_IOPS,
+                            "Throughput": DISK_THROUGHPUT_MBPS,
+                            "DeleteOnTermination": True,
+                        },
+                    }
                 ],
                 TagSpecifications=[{"ResourceType": "instance", "Tags": [TAG, {"Key": "Name", "Value": "spot-compress-worker"}]}],
             )["Instances"][0]["InstanceId"]
-            return instance_id, {"type": instance_type, "vcpus": vcpus, "arch": arch, "zone": zone, "price": prices[zone], "image": image}
+            return instance_id, {
+                "type": instance_type,
+                "vcpus": vcpus,
+                "arch": arch,
+                "zone": zone,
+                "price": prices[zone],
+                "image": image,
+                "disk_gib": disk_gib,
+            }
         except Exception as exc:  # noqa: BLE001 - capacity in one zone says nothing about the next
             last_error = exc
             logger.warning(f"{instance_type} in {zone}: {exc}")
@@ -423,6 +472,15 @@ def launch(ec2, instance_type, max_price, sg, user_data):
 def fetched(status):
     """How many of the jobs the worker has finished fetching, whatever the outcome."""
     return sum(count for key, count in status["fetch"].items() if key != "bytes")
+
+
+def breakdown(fetch):
+    """The worker's fetch outcomes for the bar: "ok 2,400 · http-429 37 · timeout 3".
+
+    Shown live so a CDN block (a climbing http-403/429) cannot be mistaken for a hang.
+    """
+    outcomes = sorted(((k, v) for k, v in fetch.items() if k != "bytes" and v), key=lambda kv: (kv[0] != "ok", kv[0]))
+    return " · ".join(f"{key} {count:,}" for key, count in outcomes)
 
 
 class PolledBar:
@@ -444,6 +502,10 @@ class PolledBar:
         if self.bar and count > self.shown:
             self.bar(count - self.shown)
             self.shown = count
+
+    def text(self, text):
+        if self.bar:
+            self.bar.text(text)
 
     def close(self):
         self.stack.close()
@@ -482,7 +544,8 @@ class Worker:
                     raise
                 time.sleep(0.3 * (attempt + 1))
 
-    def wait_ready(self, deadline):
+    def wait_ready(self, deadline, waiting=None):
+        """Poll /health until it answers; `waiting()` is called on every miss, to say so."""
         while True:
             try:
                 self.request("GET", "/health", attempts=1)
@@ -490,10 +553,39 @@ class Worker:
             except httpx.TransportError, httpx.HTTPStatusError:
                 if time.time() > deadline:
                     raise RuntimeError("the worker never came up") from None
+                if waiting:
+                    waiting()
                 time.sleep(1)
 
     def close(self):
         self.client.close()
+
+
+def disk_for(jobs):
+    """GiB of gp3 for a run: the base install plus 1.5x the images it will download."""
+    images = sum(job.get("bytes") or 0 for job in jobs)
+    return BASE_DISK_GIB + math.ceil(images * 1.5 / 1024**3)
+
+
+def human_bytes(size):
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1000:
+            return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
+        size /= 1000
+    return f"{size:.1f} TB"
+
+
+class Reporter:
+    """Says what a bar-less wait is waiting on, at most once every REPORT_SECONDS."""
+
+    def __init__(self):
+        self.started = self.last = time.time()
+
+    def __call__(self, what):
+        now = time.time()
+        if now - self.last >= REPORT_SECONDS:
+            self.last = now
+            logger.info(f"Spot: {what} ({now - self.started:.0f}s)")
 
 
 def run_spot(
@@ -504,12 +596,16 @@ def run_spot(
     max_price=DEFAULT_MAX_PRICE,
     env_file=DEFAULT_ENV_FILE,
     fetch_message=None,
-    terminate_when_ready=True,
+    terminate_when_ready=False,
 ):
     """Encode the spool's images on one Spot instance and merge the results into `outdir`.
 
     Returns a summary dict. Leaves the spool alone: the caller's ordinary local sweep clears
     the entries whose blobs arrived and encodes the rest.
+
+    `terminate_when_ready` is a shutdown drill, for checking by hand that the worker's
+    SIGTERM-ignoring service still dies on termination: the instance is launched, waited
+    for, and terminated with no work sent. Never on for a real run.
     """
     jobs, skipped = build_jobs(outdir, log_paths, fetch_message=fetch_message)
     logger.info(
@@ -533,27 +629,42 @@ def run_spot(
     times = {"launch": time.time()}
     merged = existing = 0
     try:
-        instance_id, info = launch(ec2, instance_type, max_price, env["SPOT_COMPRESS_SG"], render_user_data(cert_pem, key_pem, secret))
-        logger.info(f"Spot: launched {instance_id} ({info['type']}, {info['vcpus']} vCPU) in {info['zone']} at ${info['price']}/h")
-        ip = None
+        disk_gib = disk_for(jobs)
+        instance_id, info = launch(
+            ec2, instance_type, max_price, env["SPOT_COMPRESS_SG"], render_user_data(cert_pem, key_pem, secret), disk_gib=disk_gib
+        )
+        logger.info(
+            f"Spot: launched {instance_id} ({info['type']}, {info['vcpus']} vCPU) in {info['zone']} at ${info['price']}/h, "
+            f"{disk_gib} GiB disk for {human_bytes(sum(j.get('bytes') or 0 for j in jobs))} of images"
+        )
+        ip, report = None, Reporter()
         while not ip:
             time.sleep(1)
             ip = ec2.describe_instances(InstanceIds=[instance_id])["Reservations"][0]["Instances"][0].get("PublicIpAddress")
+            report("waiting for AWS to give the instance a public IP")
         worker = Worker(ip, cert_pem, secret)
-        worker.wait_ready(deadline=time.time() + 600)
+        report = Reporter()
+        worker.wait_ready(
+            deadline=time.time() + 600,
+            waiting=lambda: report(f"waiting for {ip} to boot and start the worker (cloud-init, then uv installs Flask)"),
+        )
         times["ready"] = time.time()
         logger.info(f"Spot: worker ready {times['ready'] - times['launch']:.0f}s after launch")
+        try:
+            net = worker.request("GET", "/net").json()
+            logger.info("Spot: network " + ", ".join(f"{key}={value}" for key, value in net.items()))
+        except Exception as exc:  # noqa: BLE001 - informational; never worth a run
+            logger.warning(f"Spot: could not read the instance's network settings: {exc}")
         if terminate_when_ready:
             # The worker answering /health means spot-worker.service is installed and gunicorn
             # is up with SIGTERM ignored, so the termination below hits the stubborn unit.
             logger.warning(f"Spot: worker on {instance_id} is ready; terminating it now, no work sent")
             return {"instance": info, "jobs": len(jobs), "terminated_when_ready": True}  # the finally terminates it
+        logger.info(f"Spot: uploading the project ({human_bytes(len(payload))}); the instance installs it with uv while it downloads")
         worker.request("POST", "/project", content=payload)
-        worker.request(
-            "POST",
-            "/jobs",
-            json={"jobs": [{"sha256": j["sha256"], "url": j["url"]} for j in jobs], "quality": settings.quality, "speed": settings.speed},
-        )
+        body = {"jobs": [{"sha256": j["sha256"], "url": j["url"]} for j in jobs], "quality": settings.quality, "speed": settings.speed}
+        logger.info(f"Spot: uploading {len(jobs):,} image URL(s) ({human_bytes(len(json.dumps(body)))})")
+        worker.request("POST", "/jobs", json=body)
 
         claimed, lock = set(), threading.Lock()
 
@@ -564,7 +675,7 @@ def run_spot(
                 merged += created
                 existing += not created
 
-        phase, progress = None, PolledBar()
+        phase, progress, stall_reported = None, PolledBar(), False
         with progress, ThreadPoolExecutor(PULL_THREADS) as pool:
             pending = []
             while True:
@@ -577,13 +688,30 @@ def run_spot(
                     # Finish the old bar before logging, so the line lands under a full bar.
                     progress.to(fetched(status) if phase == "fetching" else len(claimed))
                     progress.close()
-                    phase = status["phase"]
-                    logger.info(f"Spot: {phase} (fetch: {status['fetch']})")
                     if phase == "fetching":
+                        logger.info(f"Spot: downloads finished: {breakdown(status['fetch']) or 'nothing'}")
+                    phase, report = status["phase"], Reporter()
+                    if phase == "fetching":
+                        logger.info(f"Spot: the instance is downloading {len(jobs):,} image(s) from Discord's CDN")
                         progress.open(len(jobs), "Spot fetch")
+                    elif phase == "waiting-for-sync":
+                        logger.info("Spot: waiting for the instance to finish installing the project (uv sync)")
                     elif phase == "compressing":
+                        logger.info(f"Spot: encoding {status['fetch'].get('ok', 0):,} image(s) on {info['vcpus']} vCPU")
                         progress.open(status["fetch"].get("ok", 0), "Spot encode")
+                    elif phase == "done":
+                        logger.info("Spot: encoding finished; copying the last results back")
+                if phase == "waiting-for-sync":
+                    report("still waiting for uv sync on the instance")
                 progress.to(fetched(status) if phase == "fetching" else len(claimed))
+                if phase == "fetching":
+                    progress.text(breakdown(status["fetch"]))
+                if status.get("stalled") and not stall_reported:
+                    stall_reported = True
+                    logger.warning(
+                        f"Spot: fetching stalled - nothing finished for a while - so the instance is encoding what arrived; "
+                        f"{status['fetch'].get('stalled', 0):,} image(s) stay local"
+                    )
                 if phase in ("done", "failed"):
                     break
                 if time.time() - times["launch"] > RUN_DEADLINE_SECONDS:

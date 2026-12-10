@@ -376,6 +376,44 @@ def test_user_data_runs_the_worker_as_a_service_that_ignores_sigterm():
     assert "the-secret" not in unit
 
 
+def test_network_tuning_is_applied_before_the_worker_starts():
+    pytest.importorskip("cryptography")
+    cert_pem, key_pem = spot.make_tls_identity()
+    script = spot.render_user_data(cert_pem, key_pem, "the-secret")
+    tuning = script.index("/etc/sysctl.d/99-network.conf")
+    assert tuning < script.index("systemctl start spot-worker.service")
+    assert spot.NETWORK_SYSCTLS in script
+    assert script.index("sysctl --system") < script.index("tc qdisc replace"), "fq must be the default before queues are rebuilt"
+
+
+def test_network_tuning_values_are_ones_the_kernel_accepts():
+    settings = dict(line.split(" = ") for line in spot.NETWORK_SYSCTLS.strip().splitlines())
+    assert settings["net.ipv4.tcp_congestion_control"] == "bbr"
+    assert settings["net.core.default_qdisc"] == "fq"
+    int_max = 2**31 - 1  # every per-socket buffer limit is an int; anything larger is refused
+    assert int(settings["net.core.rmem_max"]) == int(settings["net.core.wmem_max"]) == int_max
+    for key in ("net.ipv4.tcp_rmem", "net.ipv4.tcp_wmem"):
+        low, default, high = map(int, settings[key].split())
+        assert low <= default <= high <= int_max
+    pressure = list(map(int, settings["net.ipv4.tcp_mem"].split()))
+    assert pressure == sorted(pressure)
+    assert pressure[-1] * 4096 == 10 * 1024**3, "all TCP buffers together: 10 GiB"
+
+
+def test_the_boot_script_is_valid_bash():
+    import shutil
+    import subprocess
+
+    bash = shutil.which("bash")
+    if not bash:
+        pytest.skip("no bash here")
+    pytest.importorskip("cryptography")
+    cert_pem, key_pem = spot.make_tls_identity()
+    script = spot.render_user_data(cert_pem, key_pem, "the-secret")
+    result = subprocess.run([bash, "-n"], input=script, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
 def test_project_payload_is_what_uv_sync_frozen_needs():
     with tarfile.open(fileobj=io.BytesIO(spot.project_payload()), mode="r:gz") as tar:
         names = set(tar.getnames())
@@ -432,6 +470,19 @@ def test_run_best_effort_does_nothing_without_the_flag(monkeypatch):
     assert spot.run_best_effort("x", None, args, []) is None
 
 
+def test_a_real_run_sends_the_work_instead_of_only_testing_the_shutdown(monkeypatch):
+    """terminate_when_ready is a shutdown drill: launch, wait for the worker, terminate. It
+    once defaulted to on, so every real --spot run paid for an instance that did nothing
+    and then left the whole spool to the slow local sweep."""
+    import inspect
+
+    assert inspect.signature(spot.run_spot).parameters["terminate_when_ready"].default is False
+    seen = {}
+    monkeypatch.setattr(spot, "run_spot", lambda *a, **k: seen.update(k))
+    spot.run_best_effort("x", None, _Args(), [])
+    assert not seen.get("terminate_when_ready", False)
+
+
 def test_run_best_effort_swallows_failures_so_the_local_sweep_runs(monkeypatch):
     def broken(*a, **k):
         raise RuntimeError("boom")
@@ -467,3 +518,31 @@ def test_project_payload_never_ships_a_secret(tmp_path):
 def test_credentials_default_to_the_projects_own_env_file():
     assert spot.DEFAULT_ENV_FILE == spot.PROJECT_ROOT / ".env"
     assert (spot.PROJECT_ROOT / "pyproject.toml").is_file()
+
+
+def test_the_disk_is_sized_to_the_images_the_run_downloads():
+    """An 8 GB disk filled after ~2,500 images; every later write was an OSError."""
+    gib = 1024**3
+    jobs = [{"bytes": 10 * gib}, {"bytes": 20 * gib}, {"bytes": None}]
+    assert spot.disk_for(jobs) == spot.BASE_DISK_GIB + 45
+    assert spot.disk_for([]) == spot.BASE_DISK_GIB
+
+
+def test_our_sysctl_file_sorts_after_debians_defaults():
+    """sysctl --system applies files in name order; 50-default.conf sets fq_codel."""
+    pytest.importorskip("cryptography")
+    cert_pem, key_pem = spot.make_tls_identity()
+    script = spot.render_user_data(cert_pem, key_pem, "the-secret")
+    name = script.split("/etc/sysctl.d/")[1].split(" ")[0]
+    assert name > "50-default.conf"
+
+
+def test_a_wait_without_a_bar_says_what_it_waits_on_every_few_seconds(monkeypatch, captured_logs):
+    clock = [1000.0]
+    monkeypatch.setattr(spot.time, "time", lambda: clock[0])
+    report = spot.Reporter()
+    for _ in range(12):
+        clock[0] += 1
+        report("waiting for the worker")
+    said = [line.strip() for line in captured_logs if "waiting for the worker" in line]
+    assert said == ["Spot: waiting for the worker (5s)", "Spot: waiting for the worker (10s)"]

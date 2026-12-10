@@ -19,7 +19,19 @@ import pytest
 from loguru import logger
 from PIL import Image
 
-from discord_message_retriever import attachments, emotes, envfile, logfile, retriever, throttle
+from discord_message_retriever import attachments, emotes, envfile, history, logfile, retriever, throttle
+
+
+@pytest.fixture(autouse=True)
+def no_real_avatar_downloads(monkeypatch):
+    """Runs now save the avatars and icons their history refers to. In tests that would be
+    a real CDN request, so the default client refuses every one; a test that exercises
+    downloads passes its own client."""
+
+    def refuse(request):
+        raise AssertionError(f"a test tried to download {request.url} for real")
+
+    monkeypatch.setattr(history, "make_client", lambda: httpx.Client(transport=httpx.MockTransport(refuse)))
 
 
 @pytest.fixture(autouse=True)

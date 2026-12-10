@@ -25,6 +25,7 @@ from discord_message_retriever import attachments as attachments_module
 from discord_message_retriever import client as client_module
 from discord_message_retriever import emotes as emotes_module
 from discord_message_retriever import exclude as exclude_module
+from discord_message_retriever import history as history_module
 from discord_message_retriever import logfile as logfile_module
 from discord_message_retriever import throttle as throttle_module
 from discord_message_retriever.cli import entry_point
@@ -400,6 +401,8 @@ class ThreadSummary(NamedTuple):
     parent_id: str | None = None
     # Carried so a thread never has to be asked for by id just to learn what it is called.
     name: str | None = None
+    # The thread object as listed, for the history file (its name, tags, archived state).
+    raw: dict | None = None
 
 
 def _thread_summary(thread):
@@ -411,6 +414,7 @@ def _thread_summary(thread):
         declared is None or declared in THREAD_TYPES,
         str(parent) if parent is not None else None,
         thread.get("name"),
+        thread,
     )
 
 
@@ -554,8 +558,14 @@ def get_guild_id_from_channel_id(channel_id):
     return guild_id
 
 
+def get_guild(guild_id):
+    """The guild object - name, icon, banner, roles, emojis, stickers, member counts - or None."""
+    data = get_api_data(f"{DISCORD_API_ENDPOINT}/guilds/{guild_id}?with_counts=true")
+    return data if isinstance(data, dict) else None
+
+
 def get_guild_name(guild_id):
-    data = get_api_data(f"{DISCORD_API_ENDPOINT}/guilds/{guild_id}")
+    data = get_guild(guild_id)
     return data.get("name", "Unknown Guild") if data else "Unknown Guild"
 
 
@@ -951,6 +961,7 @@ def fetch_messages(
     pipeline=None,
     emote_pipeline=None,
     description=None,
+    history=None,
 ):
     """Retrieve one channel. Returns True if the channel was read to the end.
 
@@ -970,6 +981,9 @@ def fetch_messages(
 
     `description` is the channel's ChannelDescription when a listing already supplied
     one; without it the channel is asked for, once it is known to hold something.
+
+    `history` is a history.History: every author, mention and replied-to author on these
+    messages is a profile snapshot, recorded when it differs from the last one.
     """
     # Explicitly against None: zero is a legitimate cursor meaning "older than any
     # message", which is what a pre-2015 --after clamps to. With no cursor, the channel
@@ -1042,6 +1056,8 @@ def fetch_messages(
                         pipeline.submit(attachments_module.collect_jobs(message))
                     if emote_pipeline is not None:
                         emote_pipeline.submit(emotes_module.collect_jobs(message))
+                    if history is not None:
+                        history.observe_message(message)
 
                 if pipeline is not None:
                     # Keeps the tally, the failures file and the bar text moving even
@@ -1230,6 +1246,7 @@ def main():
     attachments_module.add_arguments(parser)
     emotes_module.add_arguments(parser)
     exclude_module.add_arguments(parser)
+    history_module.add_arguments(parser)
 
     args = parser.parse_args()
     attachments_module.validate_arguments(args)
@@ -1263,8 +1280,11 @@ def main():
     # to be a full archive when threads may be missing from it.
     thread_failures = []
 
+    history = history_module.History(channel_or_guild_id, args.history_dir)
     if args.id_type == "guild":
-        guild_name = get_guild_name(channel_or_guild_id)
+        guild = get_guild(channel_or_guild_id)
+        guild_name = (guild or {}).get("name") or "Unknown Guild"
+        history.observe_guild(guild)
         try:
             guild_channels = get_guild_channels(channel_or_guild_id)
         except DiscordApiError as exc:
@@ -1278,6 +1298,9 @@ def main():
         # listed (one request each saved) and their messages never walked. Name patterns
         # are resolved to ids here, against the listing, so the thread filter below is a
         # pure id check.
+        # The whole listing, exclusions included: what the guild has is history whether or
+        # not this run reads it.
+        history.observe_channels(guild_channels)
         excluded_ids, matched = channel_filter.resolve(guild_channels)
         exclude_module.report(matched, excluded_ids)
         guild_channels = [c for c in guild_channels if str(c.get("id")) not in excluded_ids]
@@ -1287,6 +1310,7 @@ def main():
         # A thread under an excluded parent is dropped too - a skipped forum channel takes
         # its posts with it - and the guild-wide active listing can surface such a thread
         # even though its parent was never passed to collect_threads.
+        history.observe_threads([t.raw for t in threads])
         threads, _ = exclude_module.filter_threads(threads, excluded_ids)
         if threads:
             logger.info(f"Found {len(threads)} thread(s) to archive")
@@ -1298,6 +1322,9 @@ def main():
         channel_type = (channel or {}).get("type")
         if is_dm:
             guild_name += "DM"
+            history.observe_dm(channel)
+        elif channel:
+            history.observe_channels([channel], complete=False)
         # Forum and media channels hold no messages themselves - only their threads do.
         if channel_type in THREAD_PARENT_TYPES and channel_type not in MESSAGE_CHANNEL_TYPES:
             channel_ids = []
@@ -1306,6 +1333,7 @@ def main():
         threads = []
         if not is_dm and channel_type in THREAD_PARENT_TYPES:
             threads, thread_failures = collect_threads(channel_guild_id, [channel], parent_id=channel_or_guild_id)
+            history.observe_threads([t.raw for t in threads])
             if threads:
                 logger.info(f"Found {len(threads)} thread(s) to archive")
             channel_ids += [t.id for t in threads]
@@ -1319,6 +1347,9 @@ def main():
     writer_thread.start()
 
     pipeline, emote_pipeline = build_pools(args)
+    if emote_pipeline is not None:
+        # The guild's whole emoji and sticker list, not only the ones its messages use.
+        emote_pipeline.submit(history_module.guild_emote_jobs(history.guild))
 
     # Text lines from a multi-channel run are buffered in memory and merged into one
     # chronologically sorted file. JSON is not: a guild's worth of it will not fit in
@@ -1342,6 +1373,7 @@ def main():
                 pipeline=pipeline,
                 emote_pipeline=emote_pipeline,
                 description=descriptions.get(str(channel_id)),
+                history=history,
             ):
                 truncated_channels.append(channel_id)
         completed = True
@@ -1349,6 +1381,7 @@ def main():
         logger.info("Interrupted - flushing buffered messages first")
     finally:
         stop_walk(writer_thread, pipeline, completed)
+        history.close()
     interrupted = not completed
 
     # The writer opens lazily, so the file exists only if something was actually written.
@@ -1390,6 +1423,10 @@ def main():
     interrupted, download_counts, compress_counts, emote_counts = wind_down_pools(
         args, pipeline, emote_pipeline, interrupted, source="retrieved"
     )
+    if not interrupted:
+        history_module.fetch_scope_assets(history, args)
+    if history.path.exists():
+        written_paths.append(str(history.path))
     if pipeline is not None and os.path.isdir(args.attachment_dir):
         written_paths.append(args.attachment_dir)
     if emote_pipeline is not None:

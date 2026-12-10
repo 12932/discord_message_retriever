@@ -14,8 +14,11 @@ dependencies = [
 
 [project.scripts]
 discord-message-retriever = "discord_message_retriever.retriever:main"
+discord-dm-backup = "discord_message_retriever.dms:main"
+discord-history-backfill = "discord_message_retriever.history:backfill_main"
 discord-log-diff = "discord_message_retriever.differ:main"
 discord-log-topup = "discord_message_retriever.topup:main"
+discord-log-merge = "discord_message_retriever.merge:main"
 discord-message-deleter = "discord_message_retriever.deleter:main"
 discord-attachment-rescue = "discord_message_retriever.attachments:main"
 discord-attachment-compress = "discord_message_retriever.attachments:compress_main"

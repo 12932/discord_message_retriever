@@ -458,7 +458,7 @@ real log that is 21.8x smaller at over 3 GB/s, so there is no 7-Zip pass to reme
 afterwards. `--no-zstd` (on the retriever, and on `discord-log-topup --no-append`) writes
 plain `.jsonl` instead. Text output is never compressed.
 
-Every tool that reads a log - top-ups, the differ, the deleter, emote collection and
+Every tool that reads a log - top-ups, the differ, the merge, the deleter, emote collection and
 `--spot` - takes plain or zstd alike. They go by the file's contents rather than its
 name, so older hand-made 7-Zip `.zst` archives, `.zstd` names and a misnamed file all
 read the same. A `.7z`, gzip or zip archive still has to be extracted first, and the tool
@@ -630,6 +630,23 @@ backoff below anything.
 Exits 1 if any channel was left incomplete or discovery could not be completed, so
 re-running until it exits 0 is safe and converges. JSONL only: the text format does not
 retain message ids to resume from.
+
+## Edits and deletions
+
+A message logged once is never fetched again by the walk, so a top-up also re-reads the
+last **3 days** of every channel it checks (`--recheck-days`, `0` turns it off) and
+compares that with the log:
+
+- an **edited** message has its new version appended - the old line stays, and the later
+  line is the current one, which is how the merge reads it too;
+- a message the log **never had** is appended;
+- one Discord **no longer returns** is recorded as `message-deleted` in the history file,
+  once.
+
+"Edited" means the text, embeds, attachments or poll changed; re-signed attachment URLs
+and moved reaction counts are not edits. Most edits happen within minutes of posting.
+One made after the window passes is only caught by a full re-scrape. The cost is about
+one request per 100 messages posted in the window.
 
 ## Channels you have lost access to
 
@@ -804,6 +821,161 @@ resets each run. The first time it slows a route, it says so:
 
 ```
 Rate limited on …/guilds/{id}/messages/search; pacing it at 3.0s between requests to stop drawing 429s
+```
+
+# Backing up every DM
+
+`discord-dm-backup` backs up every DM and group DM your account has open, each into its
+own log - the same log `discord-message-retriever <id> json dm` would write for it, so
+top-ups, merges and the attachment tools all work on them as usual. Run it again later and
+it tops up the logs it already made, so one command keeps every DM current.
+
+```sh
+# See what is there first: every open DM, when it was last active, and whether its log is up to date
+uv run discord-dm-backup --list
+
+# Back them all up, or bring them all up to date: the same command either way
+uv run discord-dm-backup --download-attachments --defer-compression
+
+# Leave some out: a DM's channel id, or the other person's user id
+uv run discord-dm-backup --exclude 111111111111111111 --exclude 222222222222222222
+```
+
+- **Only open DMs.** The list is the one in Discord's sidebar. A DM you closed is not in
+  it; reopen it from the person's profile and it comes back with its history.
+- **Existing logs are topped up in place**, and most cost nothing. The one listing
+  request carries each DM's newest message id, so a DM is only asked about when:
+  - Discord's newest message is newer than the log's: it is fetched from the log's cursor;
+  - or the log holds messages from the last `--recheck-days` (default 3): that window is
+    re-read for edits and deletions, exactly as `discord-log-topup` does it.
+
+  Anything else is up to date and costs no request. An edit or a deletion does not move a
+  DM's newest message id, which is why the window is checked on its own - but a DM quiet
+  for longer than the window has nothing in it to recheck. Finding each log's newest
+  message means reading the logs, which is local work shown as a "Reading logs" bar.
+  `--include-existing` makes a fresh full log instead.
+- **Profiles for every DM.** The listing carries each recipient's profile and a group's
+  name and icon, so the history file is updated for the quiet DMs too, without a request.
+- **Closed DMs** drop out of the listing, so their logs are not checked; the run says how
+  many there are. `--include-closed` asks for each one by id (one request each) and tops
+  it up like the rest.
+- A log that cannot be read, or holds no messages for its DM, is left untouched and the
+  run exits 1 after doing the others.
+- **Most recently active first**, so an interrupted run has the conversations that matter
+  most. Re-running picks up where it stopped: a DM it was in the middle of holds its oldest
+  messages so far (a DM is read oldest first), and this run tops it up from there.
+- DMs that never held a message are skipped without a request; one you can no longer read
+  is logged and passed over without stopping the rest.
+- `--after` limits every new DM the same way it limits a single run. A top-up always
+  continues from its log.
+
+# History: servers, channels, roles and profiles
+
+A message log records what was said. It does not record what the server was called that
+week, what a channel was named, which roles existed or what someone's avatar was, and
+Discord keeps none of that history itself. Every run already receives most of it - the
+guild object, the channel and thread listings, an author object on every message - so
+every retrieval, top-up and DM backup now writes it down:
+
+- **`history/<id>.jsonl.zst`**, one per log scope (the id in a log's
+  `discord_log_<id>_` name), kept apart from the log so the log stays exactly what
+  Discord sent. Each line is one thing as it was when seen, written **only when it
+  changed**, so a quiet week adds nothing:
+  - the **server** (name, icon, banner, description), its **roles**, **emojis** and
+    **stickers**;
+  - every **channel** (name, topic, category, position, permissions) and **thread**;
+  - a **DM or group DM** (name, icon, who is in it);
+  - **profiles** - username, display name, avatar, decoration, server tag - from every
+    author, mention and replied-to author a run sees. Discord sends a profile as it is
+    when fetched, so a snapshot is dated by the fetch; someone who never posts is never
+    seen;
+  - messages a top-up found **deleted** (see below).
+
+  A channel, role, emoji or sticker that drops out of a complete listing gets an
+  `"absent": true` line: deleted, or hidden from you. Threads never do, since no thread
+  listing is complete.
+- **`assets/`**: the images those records point at - avatars, banners, decorations,
+  server icons and banners, role icons, group DM icons - at the CDN's own paths, at full
+  size and animated where they are. `--no-download-avatars` skips them. Their URLs do
+  not expire after a day like attachments', but **Discord deletes an old avatar within
+  weeks of it being replaced**, so only what is current when a run sees it can be saved.
+  One that is already gone is recorded in `assets/missing.jsonl` and never asked again.
+- The server's **whole emoji and sticker list** goes to the emote store too, not only the
+  ones messages use.
+
+`--history-dir` and `--asset-dir` move either.
+
+## Profile history your logs already hold
+
+Every author object in an existing log is a snapshot of that profile when the log was
+fetched. `discord-history-backfill` records them:
+
+```sh
+uv run discord-history-backfill logs/discord_log_<id>_*.jsonl*
+```
+
+Each snapshot is dated no earlier than the log was first taken (its name says when) and
+no earlier than its message, which is exact for a log's first run and close for lines a
+top-up appended. Re-running adds nothing. It then saves every image the history refers
+to that Discord still has. Run it on the original logs, before merging.
+
+# Merging logs
+
+`discord-log-merge` combines several logs of the same guild into one new log, keeping
+each message once.
+
+```sh
+uv run discord-log-merge logs/discord_log_<guild>_merged_<date>.jsonl.zst logs/discord_log_<guild>_*.jsonl*
+```
+
+The first argument is the log to create; the rest are the logs to merge, in any order.
+Logs taken months or years apart are not copies of each other. Channels get deleted,
+history gets purged and access gets lost, so an old log often holds messages no later
+scrape can reach. Merging them is the only way to keep one complete record.
+
+When several logs hold the same message, **the copy from the most recent scrape wins**,
+because it carries later edits, reactions and author fields. "Most recent" is judged by
+the newest message each log holds, not by the order the files are listed in. A message
+logged twice within one log keeps its later line.
+
+Two exceptions keep the merge from losing anything:
+
+- **Edits.** When copies of one message differ in what an edit can change (text, embeds,
+  attachments, poll), every earlier distinct version is written beside the output, to
+  `<output>.versions.jsonl.zst`, oldest first. A re-fetch that only re-signed attachment
+  URLs or moved reaction counts is not a version, so a re-scrape of a busy server does not
+  fill it.
+- **Suspended and deleted accounts.** Discord serves their old messages under a "Deleted
+  User" placeholder. A copy that still names the real author always beats a placeholder
+  copy, however new; the report counts how many were kept that way.
+
+Run `discord-history-backfill` on the original logs **before** merging them: the merged
+log keeps only the newest copy of each message, and the older profile snapshots with it.
+
+Lines are copied **byte for byte**, never re-encoded. Logs written against older API
+versions differ only in which optional fields are present (newer ones add fields such as
+`message_snapshots` or `author.primary_guild`), so nothing needs converting and nothing
+is dropped.
+
+The output is grouped by channel and ordered by message id within each. Like every log
+here it can be plain or zstd, chosen by its name. Name it `discord_log_<guild>_...` so a
+top-up can read the guild from it. Point later top-ups at the merged log, and channels
+that only old logs knew about are picked up from where those logs stopped.
+
+It never overwrites anything: an existing output is refused, inputs are only read, and
+the merge is written to a `.partial` name that is moved into place only once complete.
+Inputs from different guilds are refused too. A guild's history does not fit in memory,
+so the merge sorts on disk, in `--tmp-dir` (default: the system temp folder, which keeps
+gigabytes of scratch off a synced folder). Allow about a tenth of the inputs'
+uncompressed size there. `--run-mb` (default 512) sets how much is sorted in memory at a
+time.
+
+A 7-Zip archive is refused with a message saying so. Archives made with the 7-Zip-zstd
+fork (method `04F71101`) cannot be opened by stock 7-Zip at all; extract them with that
+fork, or with `py7zr`:
+
+```sh
+uv run --with py7zr --with pyzstd python -c "import py7zr, sys; py7zr.SevenZipFile(sys.argv[1]).extractall(sys.argv[2])" archive.jsonl.zst out/
 ```
 
 # Finding deleted messages

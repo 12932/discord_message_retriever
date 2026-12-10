@@ -10,6 +10,15 @@ alternative, a separate dated file, is a snapshot rather than an archive - it re
 channels that had something new and says nothing at all about the ones that did not, so
 topping up from it in turn would re-read every quiet channel from its creation. That is
 `--no-append`, for when a snapshot is genuinely what you want.
+
+A message logged once is never looked at again by the walk itself, so an edit made after
+it was logged, or its deletion, would go unseen. Each top-up therefore re-reads the last
+`--recheck-days` (default 3) of every channel it checks and compares that with the log:
+a message whose text, embeds, attachments or poll changed has its new version appended
+- the old line stays, and the later line is the current one, which is how the merge
+reads it too - one the log never had is appended, and one Discord no longer returns is
+recorded as deleted in the history file. Edits older than the window are only caught by
+a re-scrape. Most edits happen within minutes of posting.
 """
 
 import argparse
@@ -20,6 +29,7 @@ import re
 import sys
 import threading
 import time
+from collections import Counter
 from typing import NamedTuple
 
 from alive_progress import alive_bar
@@ -33,12 +43,13 @@ except ImportError:  # Windows has no advisory locks, so overlapping runs go und
 from discord_message_retriever import attachments as attachments_module
 from discord_message_retriever import emotes as emotes_module
 from discord_message_retriever import exclude as exclude_module
+from discord_message_retriever import history as history_module
 from discord_message_retriever import retriever
 from discord_message_retriever import spot as spot_module
 from discord_message_retriever.backoff import DEFAULT_DATA_DIR, AccessBackoff, format_delay
 from discord_message_retriever.cli import entry_point
 from discord_message_retriever.dormancy import ThreadSchedule
-from discord_message_retriever.logfile import ensure_trailing_newline, scan_log
+from discord_message_retriever.logfile import ensure_trailing_newline, iter_log
 from discord_message_retriever.retriever import (
     ChannelDescription,
     DiscordAccessError,
@@ -55,6 +66,10 @@ from discord_message_retriever.retriever import (
     message_channel_ids,
     write_worker,
 )
+from discord_message_retriever.versions import signature
+
+# How far back each top-up re-reads already-logged messages, looking for edits and deletions.
+DEFAULT_RECHECK_DAYS = 3
 
 # Channel labels are padded so the counts line up. Capped, because one enormous channel
 # name would otherwise indent every other row clean off the 78-column box.
@@ -76,6 +91,11 @@ class Discovery(NamedTuple):
     # Channel id -> ChannelDescription for everything the listings returned, so planning
     # does not ask for each of them again by id.
     described: dict | None = None
+    # The guild's whole channel listing as Discord sent it, for the history file. None when
+    # it could not be read: an empty list would record every channel as gone.
+    listing: list | None = None
+    # Every thread object the listings returned.
+    thread_objects: list = ()
 
 
 class Deferral(NamedTuple):
@@ -120,7 +140,7 @@ def channel_label(name, channel_id, width=MAX_LABEL_WIDTH):
     return f"#{name[:room]}… ({channel_id})"
 
 
-def topup_channel(channel_id, after_id, bar=None, pipeline=None, emote_pipeline=None):
+def topup_channel(channel_id, after_id, bar=None, pipeline=None, emote_pipeline=None, history=None):
     """Queue every message in `channel_id` newer than `after_id`.
 
     Returns (count, status) where status is "ok", "no-access" or "truncated". A truncated
@@ -148,6 +168,8 @@ def topup_channel(channel_id, after_id, bar=None, pipeline=None, emote_pipeline=
                     pipeline.submit(attachments_module.collect_jobs(message))
                 if emote_pipeline is not None:
                     emote_pipeline.submit(emotes_module.collect_jobs(message))
+                if history is not None:
+                    history.observe_message(message)
             count += len(page)
             if bar:
                 bar(len(page))
@@ -163,6 +185,82 @@ def topup_channel(channel_id, after_id, bar=None, pipeline=None, emote_pipeline=
         return count, "truncated"
 
     return count, "ok"
+
+
+def scan_log_with_recent(path, since_id=None):
+    """(count, latest_by_channel, recent) from one streaming pass over the log.
+
+    `recent` maps channel -> {message id: signature} for every message newer than
+    `since_id`, the last line of a message winning - which is what the recheck compares
+    against. Empty when `since_id` is None.
+    """
+    count = 0
+    latest = {}
+    recent = {}
+    for message in iter_log(path):
+        count += 1
+        channel_id = message["channel_id"]
+        message_id = int(message["id"])
+        if message_id > latest.get(channel_id, 0):
+            latest[channel_id] = message_id
+        if since_id is not None and message_id > since_id:
+            recent.setdefault(channel_id, {})[message_id] = signature(message)
+    if not count:
+        logger.error(f"No usable messages found in {path}")
+        sys.exit(1)
+    return count, latest, recent
+
+
+def recheck_window_id(days, now=None):
+    """The snowflake `days` ago: messages newer than it are re-read."""
+    import datetime as dt
+
+    now = now or dt.datetime.now(dt.UTC)
+    return int(retriever.snowflake_from_time(now - dt.timedelta(days=days)))
+
+
+def recheck_channel(channel_id, window_id, until_id, logged, history=None, pipeline=None, emote_pipeline=None, bar=None):
+    """Re-read `channel_id`'s messages in (window_id, until_id] against what the log holds.
+
+    `logged` is {message id: signature} for what the log already has in that range. A
+    message whose signature changed is appended (an edit), as is one the log never had (a
+    message missed), and one the log has but Discord no longer returns is recorded as
+    deleted - only when the whole range was read, since a walk cut short has simply not
+    reached the rest. Returns (Counter of edited/missed/deleted, status).
+    """
+    counts = Counter()
+    returned = set()
+    try:
+        for page in iter_message_pages(channel_id, window_id, until_id=until_id):
+            if retriever.writer_failed.is_set():
+                return counts, "truncated"
+            for message in page:
+                message_id = int(message["id"])
+                returned.add(message_id)
+                if history is not None:
+                    history.observe_message(message)
+                before = logged.get(message_id)
+                if before == signature(message):
+                    continue
+                counts["edited" if before else "missed"] += 1
+                retriever.write_queue.put(json.dumps(message))
+                if pipeline is not None:
+                    pipeline.submit(attachments_module.collect_jobs(message))
+                if emote_pipeline is not None:
+                    emote_pipeline.submit(emotes_module.collect_jobs(message))
+            if bar:
+                bar(len(page))
+    except DiscordAccessError as exc:
+        logger.warning(f"Recheck skipped channel {channel_id}: {exc}")
+        return counts, "no-access"
+    except DiscordApiError as exc:
+        logger.error(f"Recheck of channel {channel_id} stopped early: {exc}")
+        return counts, "truncated"
+    if history is not None:
+        for message_id in logged:
+            if window_id < message_id <= until_id and message_id not in returned and history.message_deleted(channel_id, message_id):
+                counts["deleted"] += 1
+    return counts, "ok"
 
 
 def channel_is_idle(description, after_id):
@@ -421,8 +519,10 @@ def discover_new_channels(known_channel_ids, backoff=None, channel_filter=None, 
         logger.info("Discovering channels and threads not yet in the log...")
         failures = []
         candidates = []
+        listing = None
         try:
             channels = get_guild_channels(guild_id)
+            listing = list(channels)
         except DiscordAccessError as exc:
             # Lost access to the guild itself; its channels will all read as
             # no-access anyway, so this downgrades rather than fails the run.
@@ -458,6 +558,7 @@ def discover_new_channels(known_channel_ids, backoff=None, channel_filter=None, 
                 logger.info(f"Not listing threads for {len(channels) - len(listable)} channel(s) under access backoff")
 
         threads, thread_failures = collect_threads(guild_id, listable, parent_id)
+        thread_objects = [t.raw for t in threads if t.raw]
         described.update(retriever.describe_listed(guild_id, threads=threads))
         # A thread under an excluded parent is dropped and its id added to `excluded`, so a
         # forum channel's posts follow it out whether they were new or already in the log.
@@ -468,7 +569,16 @@ def discover_new_channels(known_channel_ids, backoff=None, channel_filter=None, 
 
         known = set(known_channel_ids)
         new = [cid for cid in dict.fromkeys(candidates) if cid not in known]
-        return Discovery(guild_id, new, failures, {t.id: t.last_message_id for t in threads if t.is_thread}, excluded, described)
+        return Discovery(
+            guild_id,
+            new,
+            failures,
+            {t.id: t.last_message_id for t in threads if t.is_thread},
+            excluded,
+            described,
+            listing,
+            thread_objects,
+        )
 
     logger.warning("Could not determine a guild from the log; topping up only what it covers")
     # No listing was read, so no name could be resolved; literal ids still apply in main.
@@ -641,12 +751,23 @@ def main():
             f"Safe to delete; costs one slow run."
         ),
     )
+    parser.add_argument(
+        "--recheck-days",
+        type=float,
+        default=DEFAULT_RECHECK_DAYS,
+        help=(
+            f"Re-read this many days of already-logged messages for edits and deletions "
+            f"(default: {DEFAULT_RECHECK_DAYS}; 0 turns it off). Costs about one request per "
+            f"100 messages posted in that window."
+        ),
+    )
     # Only for --no-append's separate file: an appended log always keeps its own format.
     retriever.add_zstd_argument(parser)
     attachments_module.add_arguments(parser)
     spot_module.add_spot_arguments(parser, with_log=False)
     emotes_module.add_arguments(parser)
     exclude_module.add_arguments(parser)
+    history_module.add_arguments(parser)
     args = parser.parse_args()
     attachments_module.validate_arguments(args)
     emotes_module.validate_arguments(args)
@@ -673,8 +794,10 @@ def main():
     # Taken before the log is read, so the cursors below cannot go stale under another run.
     log_lock = lock_log(args.logfile) if args.append else None
 
-    # Streamed: only the per-channel high-water marks are kept, not the messages.
-    total_logged, latest = scan_log(args.logfile)
+    # Streamed: only the per-channel high-water marks are kept, not the messages - plus,
+    # for the recheck, a signature for each message inside its window.
+    window_id = recheck_window_id(args.recheck_days) if args.recheck_days > 0 else None
+    total_logged, latest, recent = scan_log_with_recent(args.logfile, window_id)
     logger.info(f"Log holds {total_logged:,} messages across {len(latest)} channel(s)")
 
     # channel id -> (cursor to resume from, summary flag for a target the log misses)
@@ -687,6 +810,22 @@ def main():
 
     discovery = discover_new_channels(list(latest), backoff, channel_filter, log_scope_id(args.logfile))
     guild_id, discovery_failures = discovery.guild_id, discovery.failures
+
+    # The history lives under the log's own scope id, the same one a retriever run of that
+    # scope writes to; a renamed log falls back to its guild.
+    history = history_module.History(log_scope_id(args.logfile) or guild_id or "unscoped", args.history_dir)
+    if guild_id:
+        history.observe_guild(retriever.get_guild(guild_id))
+        if discovery.listing is not None:
+            history.observe_channels(discovery.listing)
+        history.observe_threads(discovery.thread_objects)
+    elif log_scope_id(args.logfile):
+        # A DM (or a channel whose guild could not be learned): one request for its object.
+        channel = retriever.get_api_data(f"{retriever.DISCORD_API_ENDPOINT}/channels/{log_scope_id(args.logfile)}")
+        if isinstance(channel, dict) and channel.get("type") in retriever.DM_CHANNEL_TYPES:
+            history.observe_dm(channel)
+        elif isinstance(channel, dict):
+            history.observe_channels([channel], complete=False)
 
     # Drop excluded channels that are already in the log. Discovery kept them out of
     # new_ids; this takes out their counterparts the log already holds, so an excluded
@@ -733,8 +872,12 @@ def main():
     writer_thread.start()
 
     pipeline, emote_pipeline = retriever.build_pools(args)
+    if emote_pipeline is not None:
+        # The guild's whole emoji and sticker list, not only the ones its messages use.
+        emote_pipeline.submit(history_module.guild_emote_jobs(history.guild))
 
     results = []
+    recheck = Counter()
     total_new = 0
     deferred = []
     completed = False
@@ -762,7 +905,7 @@ def main():
             for channel_id, after_id, note, name in plan:
                 if retriever.writer_failed.is_set():
                     break
-                count, status = topup_channel(channel_id, after_id, bar, pipeline=pipeline, emote_pipeline=emote_pipeline)
+                count, status = topup_channel(channel_id, after_id, bar, pipeline=pipeline, emote_pipeline=emote_pipeline, history=history)
                 results.append((name, channel_id, count, status, note))
                 total_new += count
                 # A channel can pass the planning probe and still refuse the messages
@@ -778,6 +921,22 @@ def main():
                     # strength of a rate limit is how a delay becomes a loss.
                     if channel_id in discovery.threads:
                         schedule.record_check(channel_id)
+
+        # Only channels that came back "ok" and have something logged inside the window.
+        # The range ends at the cursor this run started from: anything newer was just
+        # fetched fresh.
+        statuses = {channel_id: status for _, channel_id, _, status, _ in results}
+        to_recheck = [
+            (channel_id, after_id)
+            for channel_id, after_id, _, _ in plan
+            if window_id is not None and statuses.get(channel_id) == "ok" and recent.get(channel_id) and after_id > window_id
+        ]
+        if to_recheck and not retriever.writer_failed.is_set():
+            logger.info(f"Rechecking the last {args.recheck_days:g} day(s) of {len(to_recheck)} channel(s) for edits and deletions")
+            with alive_bar(total=sum(len(recent[c]) for c, _ in to_recheck), title="Rechecking") as bar:
+                for channel_id, after_id in to_recheck:
+                    found, _ = recheck_channel(channel_id, window_id, after_id, recent[channel_id], history, pipeline, emote_pipeline, bar)
+                    recheck.update(found)
         completed = True
     except KeyboardInterrupt:
         logger.info("Interrupted - flushing what was already fetched")
@@ -791,6 +950,7 @@ def main():
         # slow run these exist to avoid.
         backoff.save()
         schedule.save()
+        history.close()
         # The writer has stopped, so nothing below touches the log.
         if log_lock is not None:
             log_lock.close()
@@ -798,6 +958,11 @@ def main():
 
     written = not retriever.writer_failed.is_set()
     print("\n".join(build_summary(results, total_new, output_path, deferred, appending=args.append, written=written)))
+    if window_id is not None:
+        logger.info(
+            f"Recheck of the last {args.recheck_days:g} day(s): {recheck['edited']:,} edited, {recheck['deleted']:,} deleted, "
+            f"{recheck['missed']:,} missed before"
+        )
 
     def spot_phase(settings):
         # The spool can hold leftovers from earlier runs as well as this one's, so the spot
@@ -810,6 +975,9 @@ def main():
     interrupted, download_counts, compress_counts, emote_counts = retriever.wind_down_pools(
         args, pipeline, emote_pipeline, interrupted, source="new", before_compress=spot_phase
     )
+
+    if not interrupted:
+        history_module.fetch_scope_assets(history, args)
 
     if retriever.writer_failed.is_set():
         logger.error(f"Output was NOT written: the writer could not use {output_path}")

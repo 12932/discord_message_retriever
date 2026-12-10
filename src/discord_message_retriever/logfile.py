@@ -313,6 +313,17 @@ def iter_log(path):
     carries a "channel_id" - every consumer sorts or keys on those, and one malformed
     line must cost that line, not the run.
     """
+    for message, _raw in iter_log_with_lines(path):
+        yield message
+
+
+def iter_log_with_lines(path):
+    """iter_log, but each message comes with the exact line it was parsed from.
+
+    For tools that copy messages rather than reinterpret them: writing the original
+    bytes back keeps every field, in its original order, whatever API version wrote it.
+    The line is stripped of surrounding whitespace, its newline included.
+    """
     skipped = 0
     for line_number, line in enumerate(iter_lines(path), start=1):
         line = line.strip()
@@ -333,7 +344,7 @@ def iter_log(path):
         except KeyError, TypeError, ValueError:
             skipped += 1
             continue
-        yield message
+        yield message, line
 
     if skipped:
         logger.warning(f"Skipped {skipped} line(s) that were not usable Discord messages")

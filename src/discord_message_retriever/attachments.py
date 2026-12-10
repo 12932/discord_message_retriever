@@ -1776,6 +1776,7 @@ def compress_main():
         sys.exit(1)
 
 
+@entry_point
 def verify_main():
     """Entry point for discord-attachment-verify: does the index match the store?
 

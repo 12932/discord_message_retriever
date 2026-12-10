@@ -455,7 +455,7 @@ def test_discovery_reports_a_failed_listing_instead_of_shrugging(mock_api):
 
 def test_discovery_degrades_gracefully_without_a_guild(mock_api):
     mock_api(lambda request: httpx.Response(200, json={"name": "dm"}))  # no guild_id
-    assert topup.discover_new_channels(["100"]) == (None, [], [], {}, set(), None)
+    assert topup.discover_new_channels(["100"])[:6] == (None, [], [], {}, set(), None)
 
 
 def guild_with_three_channels(urls=None):
@@ -1069,7 +1069,7 @@ def topup_cut_short(monkeypatch, tmp_path, cut_short):
     monkeypatch.setattr(attachments, "download_attachment", blocked_download)
     monkeypatch.setattr(attachments, "DOWNLOAD_ABANDON_GRACE", 0.05)
 
-    def fake_topup_channel(channel_id, after_id, bar=None, pipeline=None, emote_pipeline=None):
+    def fake_topup_channel(channel_id, after_id, bar=None, pipeline=None, emote_pipeline=None, history=None):
         pipeline.submit([ATTACHMENT_JOB])
         cut_short()
         return 0, "ok"

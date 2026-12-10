@@ -616,7 +616,7 @@ def test_thread_listings_keep_the_last_message_id(mock_api):
     mock_api(handler)
     threads, _ = retriever.collect_threads("1", [])
 
-    assert threads == [retriever.ThreadSummary("900", 12345, True)]
+    assert [t._replace(raw=None) for t in threads] == [retriever.ThreadSummary("900", 12345, True)]
 
 
 def test_a_thread_listing_without_a_type_is_still_trusted_as_a_thread(mock_api):
@@ -868,8 +868,9 @@ def test_guild_run_writes_exactly_one_non_empty_file(guild_api, monkeypatch, tmp
 
     assert exit_code(retriever.main) == 0, "a clean run must exit 0"
 
-    # Logs land in the log directory, not scattered across the working directory.
-    assert list(tmp_path.iterdir()) == [tmp_path / retriever.DEFAULT_LOG_DIR]
+    # Logs land in the log directory, not scattered across the working directory; the
+    # only other thing a run leaves is the history of what the guild looked like.
+    assert {p.name for p in tmp_path.iterdir()} == {retriever.DEFAULT_LOG_DIR, "history"}
     produced = list((tmp_path / retriever.DEFAULT_LOG_DIR).iterdir())
     assert len(produced) == 1, f"expected one output file, found {[p.name for p in produced]}"
     assert produced[0].stat().st_size > 0, "output file must not be empty"
@@ -891,7 +892,7 @@ def test_output_dir_can_be_overridden(guild_api, monkeypatch, tmp_path):
     monkeypatch.setattr("sys.argv", ["prog", "600000000000000005", "json", "guild", "--output-dir", "elsewhere"])
     assert exit_code(retriever.main) == 0
 
-    assert list(tmp_path.iterdir()) == [tmp_path / "elsewhere"]
+    assert {p.name for p in tmp_path.iterdir()} == {"elsewhere", "history"}
     assert len(list((tmp_path / "elsewhere").iterdir())) == 1
 
 
